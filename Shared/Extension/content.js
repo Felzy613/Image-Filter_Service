@@ -18,8 +18,9 @@
             transition: none !important;
         }
     `;
+    // Hidden from the start, and while the settings are being read (`decided` false).
     function ensureHideStyle() {
-        if (config.isEnabled && !hideAllStyle.isConnected) {
+        if ((config.isEnabled || !decided) && !hideAllStyle.isConnected) {
             (document.head || document.documentElement).appendChild(hideAllStyle);
         }
     }
@@ -29,7 +30,10 @@
 
     // Configuration
     const config = {
-        isEnabled: true, // loaded from storage below; start optimistically enabled
+        // Whether this page's images are checked. False until the stored settings have been
+        // read (below): pictures stay hidden meanwhile, but none is touched, read or sent, so
+        // on an excluded website they never pass through the filter.
+        isEnabled: false,
         enableLogging: true,
         processedAttribute: 'data-filter-processed',
         originalSrcAttribute: 'data-original-src',
@@ -103,10 +107,11 @@
         });
         queryAllRoots(`img[${APPROVED}]`).forEach(img => img.removeAttribute(APPROVED));
         queryAllRoots(`img[${config.processedAttribute}]`).forEach(img => {
-            // Restore original src if we replaced it with a filtered version
+            // Restore original src if we replaced it with a filtered version (only then: setting
+            // the same URL again would make the browser load it again).
             const originalSrc = img.getAttribute(config.originalSrcAttribute);
             if (originalSrc) {
-                img.src = originalSrc;
+                if (img.src !== originalSrc) img.src = originalSrc;
                 img.removeAttribute(config.originalSrcAttribute);
             }
             img.removeAttribute(config.processedAttribute);
@@ -120,10 +125,14 @@
         });
     }
 
-    // Enable or disable interception. Toggling off removes the hiding CSS and
-    // reveals everything; toggling on re-injects the CSS and rescans.
+    // Enable or disable interception. Toggling off removes the hiding CSS, reveals everything
+    // and stops watching the page (as if the extension weren't installed); toggling on
+    // re-injects the CSS, watches again and rescans. The first call (settings read) decides.
+    let decided = false;
     function setEnabled(enabled) {
-        if (config.isEnabled === enabled) return; // no-op
+        const first = !decided;
+        if (!first && config.isEnabled === enabled) return; // no-op
+        decided = true;
         config.isEnabled = enabled;
         if (globalThis.__ifs && globalThis.__ifs.setEnabled) globalThis.__ifs.setEnabled(enabled);
         log('Extension enabled:', enabled);
@@ -133,11 +142,16 @@
                 hideAllStyle.parentNode.removeChild(hideAllStyle);
             }
             revealAllImages();
+            observer.disconnect();
+            stopScanning();
         } else {
             // Re-inject the hiding CSS before we rescan
             if (!hideAllStyle.parentNode) {
                 (document.head || document.documentElement).appendChild(hideAllStyle);
             }
+            observeDocument();
+            startScanning();
+            startRetrying();
             scanAndProcessImages();
         }
     }
@@ -173,7 +187,7 @@
 
     function applyEnabled() {
         const excluded = globalEnabled && isExcludedSite(excludedSites);
-        if (excluded && config.isEnabled) log('This website is excluded from filtering');
+        if (excluded && (config.isEnabled || !decided)) log('This website is excluded from filtering: the extension stays out of it');
         const on = globalEnabled && !excluded;
         setEnabled(on);
         // Not filtered: page-world.js puts the browser's own functions back (shadow roots,
@@ -265,9 +279,12 @@
     // check then fails and the pictures stay hidden; a new tab works.
     const api = typeof browser !== 'undefined' && browser && browser.runtime ? browser : null;
 
-    // Asking for the config wakes the background page, which starts loading the engine before
-    // our images arrive.
-    const engineReady = api ? api.runtime.sendMessage({ action: 'getConfig' }).catch(() => {}) : Promise.resolve();
+    // Resolves once this page turns out to be filtered and the background page has been woken
+    // (asking for the config makes it start loading the engine before our images arrive). An
+    // excluded site never wakes it. See IFS.engineReady in content-core.js.
+    const engineReady = globalThis.__ifs && globalThis.__ifs.engineReady
+        ? globalThis.__ifs.engineReady
+        : (api ? api.runtime.sendMessage({ action: 'getConfig' }).catch(() => {}) : Promise.resolve());
 
     // A check that never gets an answer (the background page restarted mid-request, an image
     // download that stalls) must not keep its slot: MAX_CONCURRENT stuck checks used to stop every
@@ -419,10 +436,16 @@
         processingQueue.add(src);
         img.setAttribute(config.processedAttribute, 'processing');
 
+        // Still wanted? Filtering may have been switched off for this page while we waited (the
+        // site was excluded, live): then the result must not be shown, and nothing more is sent.
+        // Or the page changed this image meanwhile: a newer round owns it.
+        const wanted = () => config.isEnabled && isCurrent(img, round);
+
         let response, image = null;
         try {
             log('Processing image:', src);
             await engineReady;
+            if (!wanted()) return;
 
             // Rendered size, so output is encoded at display quality.
             // clientWidth/clientHeight are the CSS layout pixels (pre-DPR).
@@ -430,8 +453,7 @@
 
             ({ response, image } = await withTimeout(requestOnDevice(src, img)));
 
-            // The page changed this image while we were checking it: a newer round owns it.
-            if (!isCurrent(img, round)) return;
+            if (!wanted()) return;
 
             if (response && response.success && !response.error && !response.fallback) {
                 if (response.filtered === false) {
@@ -443,7 +465,7 @@
                 } else if (response.mask && image) {
                     // Skin found — paint the grey here at display resolution.
                     const filteredUrl = await paintFilteredImage(image, response.mask, displayHint);
-                    if (!isCurrent(img, round)) return;  // changed while encoding
+                    if (!wanted()) return;  // changed (or switched off) while encoding
                     imageCache.set(src, { filteredUrl, ts: Date.now() });
                     revealWhenShowing(img, filteredUrl, round);
                     log('Skin filtered:', src);
@@ -466,7 +488,7 @@
 
         } catch (error) {
             log('Error processing image:', error);
-            if (isCurrent(img, round)) img.setAttribute(config.processedAttribute, 'failed');
+            if (wanted()) img.setAttribute(config.processedAttribute, 'failed');
         } finally {
             processingQueue.delete(src);
             // Our own decoded copy (not the page's <img>): let it go now rather than at GC.
@@ -514,7 +536,7 @@
     // Pin the approved URL; the image stays 'processing' (hidden) until tryReveal sees the
     // element has finished loading exactly that URL. Results from a stale round are dropped.
     function revealWhenShowing(img, url, round) {
-        if (!isCurrent(img, round)) return;
+        if (!config.isEnabled || !isCurrent(img, round)) return;
         const check = () => tryReveal(img);
         img.addEventListener('load', check, { once: true });
         img.addEventListener('error', check, { once: true });
@@ -605,6 +627,7 @@
     // Also called by content-core.js for mutations inside shadow roots (its observer reports
     // more attributes, e.g. style/class, which are not ours to act on here).
     function handleImgMutations(mutations) {
+        if (!config.isEnabled) return;  // settings not read yet (pictures stay hidden), or off here
         mutations.forEach((mutation) => {
             if (mutation.type === 'attributes' && !IMG_ATTRIBUTES.includes(mutation.attributeName)) return;
             // Check added nodes. While the page is in a feedback loop with us (content-core.js,
@@ -676,29 +699,42 @@
         };
     }
 
-    // Start observing
-    observer.observe(document.documentElement, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['src', 'srcset', 'data-src', 'data-lazy', 'data-original', 'data-lazy-src']  // on <img> and <source>
-    });
-    
-    // Initial scan
+    // Start observing (from the start: it also keeps the hiding style in place while the settings
+    // are being read). Stopped on a page that isn't filtered (setEnabled).
+    function observeDocument() {
+        observer.observe(document.documentElement, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: IMG_ATTRIBUTES  // on <img> and <source>
+        });
+    }
+    observeDocument();
+
+    // Initial scan (does nothing until the settings are read; setEnabled scans then)
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', scanAndProcessImages);
     } else {
         scanAndProcessImages();
     }
-    
+
     // Rescan frequently for lazy-loaded images - critical for religious compliance
     // 250 ms while the page is active; once it has been still for a few seconds, once a second; never
     // in a hidden tab (content-core.js IFS.shouldPoll). Images are hidden by CSS until checked, so this
     // only affects how soon a lazy image is picked up, not whether it is hidden.
-    setInterval(() => {
-        const ifs = globalThis.__ifs;
-        if (!ifs || !ifs.shouldPoll || ifs.shouldPoll('img', 1000)) scanAndProcessImages();
-    }, 250);
+    let scanTimer = null;
+    function startScanning() {
+        if (scanTimer) return;
+        scanTimer = setInterval(() => {
+            const ifs = globalThis.__ifs;
+            if (!ifs || !ifs.shouldPoll || ifs.shouldPoll('img', 1000)) scanAndProcessImages();
+        }, 250);
+    }
+    function stopScanning() {
+        clearInterval(scanTimer);
+        scanTimer = null;
+    }
+    // (started by setEnabled once the settings say this page is filtered)
     
     // Scan on scroll to catch images before they become visible
     let scrollTimeout;
@@ -726,16 +762,21 @@
     const RETRY_MIN_MS = 5000;
     const RETRY_MAX_MS = 60000;
     let retryDelay = RETRY_MIN_MS;
+    let retryTimer = null;
     function retryFailedImages() {
-        if (config.isEnabled && requeueFailedImages() > 0) {
+        retryTimer = null;
+        if (!config.isEnabled) return;  // not filtered here: stops (setEnabled starts it again)
+        if (requeueFailedImages() > 0) {
             log(`Retrying failed images (next check in ${Math.min(retryDelay * 2, RETRY_MAX_MS) / 1000}s if they fail again)`);
             retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
         } else {
             retryDelay = RETRY_MIN_MS;
         }
-        setTimeout(retryFailedImages, retryDelay);
+        retryTimer = setTimeout(retryFailedImages, retryDelay);
     }
-    setTimeout(retryFailedImages, retryDelay);
+    function startRetrying() {
+        if (!retryTimer) retryTimer = setTimeout(retryFailedImages, retryDelay);
+    }
 
     // Listen for messages from background script
     if (api) api.runtime.onMessage.addListener((request, sender, sendResponse) => {
@@ -756,10 +797,11 @@
         }
     });
 
-    // Load the persisted enabled state so the content script starts in
-    // the correct mode — especially important if the user previously disabled the
-    // extension and then navigates to a new page.
-    // Same for excluded websites: on one, everything is revealed as soon as this resolves.
+    // Load the persisted enabled state and the excluded websites. Nothing is checked until this
+    // has answered (see config.isEnabled): on an excluded website everything is revealed as soon
+    // as it does, and no picture has been read or sent. If it fails, the page is filtered (fail
+    // closed). Without the extension API (a Safari bug, see content-core.js) it is filtered too:
+    // every check then fails and the pictures stay hidden, as before.
     if (api) api.storage.local.get(['isEnabled', 'excludedSites', 'platform']).then(result => {
         // Only the iPhone/iPad extension has an off switch. On the Mac a stored "off" (left
         // over from before it was removed) must not count — and an unknown platform fails
@@ -768,8 +810,10 @@
         excludedSites = Array.isArray(result.excludedSites) ? result.excludedSites : [];
         applyEnabled();
     }).catch(err => {
-        log('Failed to load initial config:', err);
+        log('Failed to load initial config, filtering this page:', err);
+        if (!decided) applyEnabled();
     });
+    else applyEnabled();
 
     log('Image Filter Service initialized');
 })();

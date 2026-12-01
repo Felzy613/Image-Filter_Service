@@ -11,6 +11,7 @@
       src      = folder with the content scripts (default /Shared/Extension): to compare two versions,
                  serve a second copy (git worktree) and pass src=/other/path
       raf=emulate   for headless/background panes that never fire requestAnimationFrame
+      excluded=1    this host is an excluded website: measures what the extension still costs there (should be ~0)
       trace=1       also report which code paths issue the style reads
 
   The counts are the reliable numbers (the milliseconds vary run to run). `invariants` checks the safety
@@ -93,7 +94,7 @@ window.H = (() => {
 // ---------- stub of the extension API ----------
 window.browser = {
   runtime: { sendMessage: () => Promise.resolve({ success: true, engine: 'server', isEnabled: true, platform: 'mac', filtered: false, containsSkin: false }), onMessage: { addListener() {} } },
-  storage: { local: { get: () => Promise.resolve({ platform: 'mac' }) } }
+  storage: { local: { get: () => Promise.resolve({ platform: 'mac', excludedSites: new URLSearchParams(location.search).get('excluded') ? [location.hostname] : [] }) } }
 };
 </script>
 <script>

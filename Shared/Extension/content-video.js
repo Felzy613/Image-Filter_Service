@@ -314,6 +314,7 @@
             if (!url) return this.redraw();
             const round = IFS.newRound(this.video, 'poster');
             const r = await IFS.checkUrl(url);
+            if (!players.has(this.video)) return;  // switched off for this page meanwhile
             if (!IFS.isCurrent(this.video, round, 'poster') || this.hasFrame || r.failed) {
                 if (r.failed) this.posterUrl = null;  // try again on the next render
                 return;
@@ -328,7 +329,7 @@
         }
 
         async render() {
-            if (this.busy || this.unreadable || !IFS.enabled || !players.has(this.video)) return;
+            if (this.busy || this.unreadable || !IFS.checking || !players.has(this.video)) return;
             const v = this.video;
             if (v.readyState < 2 || !v.videoWidth) {
                 if (this.unfiltered) return;
@@ -359,7 +360,9 @@
                 let r;
                 try {
                     r = await IFS.checkCanvas(work, { mode: 'fast' });
+                    if (!players.has(v)) return;  // switched off for this page meanwhile
                 } catch (error) {
+                    if (!players.has(v)) return;
                     // Cross-origin without CORS, or DRM: we can't see the frames, so this video
                     // can't be filtered. Play it as is. Any other error (timeout…): a failed
                     // check, like r.failed below.
@@ -393,7 +396,7 @@
             this.looping = true;
             const v = this.video;
             const step = () => {
-                if (!players.has(v) || !IFS.enabled || v.paused || v.ended || this.unreadable) {
+                if (!players.has(v) || !IFS.checking || v.paused || v.ended || this.unreadable) {
                     this.looping = false;
                     this.render();
                     return;
@@ -407,7 +410,8 @@
     }
 
     function adopt(video) {
-        if (!IFS.enabled || players.has(video) || !video.isConnected) return;
+        // Not before the settings are read (the video stays hidden), nor on a page that isn't filtered.
+        if (!IFS.checking || players.has(video) || !video.isConnected) return;
         players.set(video, new Player(video));
     }
 
@@ -419,7 +423,7 @@
         scanRoot: scan,
 
         onMutations(added, attrs) {
-            if (!IFS.enabled) return;
+            if (!IFS.checking) return;
             for (const n of added) {
                 if (n.tagName === 'VIDEO') adopt(n);
                 else for (const v of n.querySelectorAll('video')) adopt(v);
@@ -439,7 +443,7 @@
                 if (!video.isConnected) p.destroy();
                 else if (!p.busy) p.place();
             }
-            if (IFS.enabled) for (const root of IFS.allRoots()) scan(root);
+            if (IFS.checking) for (const root of IFS.allRoots()) scan(root);
         },
 
         setEnabled(on) {

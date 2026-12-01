@@ -62,7 +62,7 @@
 
     function processSingle(el) {
         const kind = kindOf(el);
-        if (!kind || !IFS.enabled) return;
+        if (!kind || !IFS.checking) return;  // settings not read yet, or this page isn't filtered
         const raw = rawUrl(el, kind);
         const url = raw ? abs(raw) : '';
         if (!url || !isPicture(el, kind, url)) {
@@ -290,7 +290,7 @@
     });
 
     function processSvg(svg, { keepShowing = false } = {}) {
-        if (!IFS.enabled || !svg.isConnected) return;
+        if (!IFS.checking || !svg.isConnected) return;  // (picked up by tick once the settings are read)
         const rect = svg.getBoundingClientRect();
         if (rect.width < 1 || rect.height < 1) {
             clearRaster(svg);
@@ -378,7 +378,7 @@
     }
 
     function scanTree(root) {
-        if (!IFS.enabled) return;
+        if (!IFS.checking) return;
         for (const el of root.querySelectorAll(UNHANDLED_SINGLE)) processSingle(el);
         for (const svg of root.querySelectorAll(`svg:not([${STATE}])`)) {
             if (isOuterSvg(svg) && !svgQueue.has(svg)) queueSvg(svg);
@@ -389,7 +389,7 @@
         scanRoot: scanTree,
 
         onMutations(added, attrs) {
-            if (!IFS.enabled) return;
+            if (!IFS.checking) return;
             for (const n of added) {
                 const outer = outerSvgOf(n.parentElement || n);
                 if (outer && outer !== n) {
@@ -417,7 +417,7 @@
         },
 
         tick() {
-            if (!IFS.enabled) return;
+            if (!IFS.checking) return;
             const now = Date.now();
             for (const [el, r] of retry) {
                 if (!el.isConnected) {

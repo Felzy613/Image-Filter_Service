@@ -66,6 +66,12 @@ video:not([data-ifs-unfiltered])${S} { opacity: 0 !important; transition: none !
             : { value, writable: true, enumerable: true, configurable: true });
     }
 
+    // Shadow roots made here (weakly held): on release they lose the stopgap sheet and their
+    // host's tag, so on an excluded site no web component keeps anything of ours. (content-core.js
+    // strips the roots it knows about itself; this covers any it hadn't found yet.)
+    const madeRoots = [];
+    let pruneAt = 256;
+
     const RELEASE_EVENT = 'ifs-release-page-world';
     let challengeWatch = null;
     let released = false;
@@ -82,6 +88,16 @@ video:not([data-ifs-unfiltered])${S} { opacity: 0 !important; transition: none !
         if (challengeWatch) challengeWatch.disconnect();
         document.removeEventListener(RELEASE_EVENT, release, true);
         try { delete window[GUARD]; } catch (e) {}
+        for (const ref of madeRoots.splice(0)) {
+            const root = ref.deref ? ref.deref() : ref;
+            if (!root) continue;
+            try {
+                if (sheet && root.adoptedStyleSheets.includes(sheet)) {
+                    root.adoptedStyleSheets = root.adoptedStyleSheets.filter(s => s !== sheet);
+                }
+                if (root.host) root.host.removeAttribute('data-ifs-shadow');
+            } catch (e) {}
+        }
     }
 
     const nativeAttachShadow = Element.prototype.attachShadow;
@@ -91,10 +107,19 @@ video:not([data-ifs-unfiltered])${S} { opacity: 0 !important; transition: none !
             try {
                 root.adoptedStyleSheets = [...root.adoptedStyleSheets, hideSheet()];
             } catch (e) { /* very old engine */ }
+            if (!released) {
+                madeRoots.push(typeof WeakRef === 'function' ? new WeakRef(root) : root);
+                if (madeRoots.length > pruneAt && typeof WeakRef === 'function') {  // drop roots that are gone
+                    const live = madeRoots.filter(ref => ref.deref());
+                    madeRoots.length = 0;
+                    madeRoots.push(...live);
+                    pruneAt = Math.max(256, live.length * 2);
+                }
+            }
             // Not now: custom-element constructors must not add attributes.
             const host = this;
             queueMicrotask(() => {
-                try { host.setAttribute('data-ifs-shadow', ''); } catch (e) {}
+                try { if (!released) host.setAttribute('data-ifs-shadow', ''); } catch (e) {}
             });
             return root;
         });

@@ -12,6 +12,12 @@
 // The rule everything follows: a picture is never visible until the exact pixels shown have
 // been checked. Hiding is done by CSS that is in place before the page paints, in the
 // document and in every shadow root; showing happens only after a check.
+//
+// Nothing is checked before content.js has read the stored settings (IFS.setEnabled): until
+// then everything stays hidden, and no picture is read, decoded or sent to the engine. On a
+// website the user excluded (or with filtering switched off on iOS) the extension then takes
+// itself off the page completely: styles removed, everything put back, observers and polls
+// stopped. So an excluded site's pictures never pass through the filter at all.
 (function () {
     'use strict';
 
@@ -20,7 +26,15 @@
     const STATE = 'data-filter-processed';
     IFS.SPEC = SPEC;
     IFS.STATE = STATE;
-    IFS.enabled = true;  // set from storage by content.js -> IFS.setEnabled
+    // enabled: the extension is on this page (hiding, reading what the page shows). Only false
+    // once the settings say this page isn't filtered.
+    // checking: pictures may be read and checked. Only once the settings have been read and
+    // say this page is filtered. Modules that read pixels check this one.
+    IFS.enabled = true;
+    IFS.checking = false;
+    IFS.settled = false;
+    let settle;
+    IFS.whenSettled = new Promise(resolve => { settle = resolve; });
     IFS.log = (...args) => console.log('[Image Filter Service]', ...args);
 
     // --- Activity: keeps the periodic safety nets cheap ------------------------------------
@@ -106,6 +120,7 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
         pseudo: styleElement('', 'pseudo')
     };
     // A page script may remove our <style>s; the observer puts them back before the next paint.
+    // (Also while the settings are being read: until then everything stays hidden.)
     IFS.ensureDocumentStyles = function () {
         if (!IFS.enabled) return;
         const parent = document.head || document.documentElement;
@@ -313,6 +328,11 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
         handleRecords(records);
     });
     observer.observe(document, OBSERVE);
+    // Watching again after filtering was switched back on for this page (see IFS.setEnabled).
+    function observeAll() {
+        observer.observe(document, OBSERVE);
+        for (const root of IFS.allRoots()) if (root !== document) observer.observe(root, OBSERVE);
+    }
 
     // Rich-text editors own the DOM inside them: ProseMirror (claude.ai, many others) and
     // CodeMirror rebuild an element when an attribute on it changes. Modules that mark or probe
@@ -341,26 +361,46 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', () => { IFS.touch(); scanAll(); });
     }
-    setInterval(scanAll, 250);
+    let scanTimer = setInterval(scanAll, 250);
 
     // --- Enable / disable (driven by content.js setEnabled) ----------------------------
+    // content.js calls this once it has read the stored settings (the first call settles the
+    // page), and again whenever the popup changes them.
     IFS.setEnabled = function (on) {
-        if (IFS.enabled === on) return;
+        const first = !IFS.settled;
+        if (!first && IFS.enabled === on) return;
+        const changed = IFS.enabled !== on;
+        IFS.settled = true;
         IFS.enabled = on;
-        if (on) {
-            IFS.ensureDocumentStyles();
-        } else {
-            for (const s of Object.values(docStyles)) s.remove();
-            clearPseudoRules();
+        IFS.checking = on;
+        if (changed) {
+            if (on) {
+                IFS.ensureDocumentStyles();
+            } else {
+                for (const s of Object.values(docStyles)) s.remove();
+                clearPseudoRules();
+            }
+            for (const root of roots) ensureRootStyles(root);
+            for (const m of modules) if (m.setEnabled) m.setEnabled(on);
         }
-        for (const root of roots) ensureRootStyles(root);
-        for (const m of modules) if (m.setEnabled) m.setEnabled(on);
-        if (on) {
+        if (!on) {
+            // Off for this page: nothing of ours keeps running here.
+            observer.disconnect();
+            clearInterval(scanTimer);
+            scanTimer = null;
+        } else if (changed) {
+            observeAll();
+            if (!scanTimer) scanTimer = setInterval(scanAll, 250);
+            discoverRoots(document);  // shadow roots made while we weren't watching
             for (const root of IFS.allRoots()) {
                 if (IFS.img && IFS.img.scanRoot && root !== document) IFS.img.scanRoot(root);
                 for (const m of modules) if (m.scanRoot) m.scanRoot(root);
             }
+        } else {
+            // First settle, filtering on: the modules that waited for it (SVGs, videos) start now.
+            for (const m of modules) if (m.tick) m.tick();
         }
+        if (first) settle(on);
     };
 
     // --- Check rounds (see content.js): a newer check makes older results stale -------
@@ -391,14 +431,25 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
 
     // --- Engine --------------------------------------------------------------------------
     // Pictures are checked by the engine in the background page (ondevice/engine.js). Asking for
-    // the config also wakes that page, which starts loading the engine before our images arrive.
-    IFS.engineReady = api ? api.runtime.sendMessage({ action: 'getConfig' }).catch(() => {}) : Promise.resolve();
+    // the config also wakes that page, which starts loading the engine before our images arrive —
+    // but only once this page turns out to be filtered: an excluded site doesn't wake it.
+    IFS.engineReady = IFS.whenSettled.then(on => (on && api
+        ? api.runtime.sendMessage({ action: 'getConfig' }).catch(() => {})
+        : undefined));
+    // Every check waits here first. False: this page isn't filtered (any more), so nothing may be
+    // read or sent; the caller drops the check (its result is never used).
+    IFS.mayCheck = async function () {
+        await IFS.whenSettled;
+        if (!IFS.checking) return false;
+        await IFS.engineReady;
+        return IFS.checking;
+    };
     if (api) api.runtime.onMessage.addListener(request => {
         // The engine works again after failing to load (background.js): everything that failed
         // meanwhile is checked again now. Without this, inline SVGs, CSS pictures and
         // <object>/<embed> waited out their own back-off (up to 60 s) — a toolbar of icons stayed
         // blank for up to a minute after the filter was back. (content.js handles <img>.)
-        if (request.action === 'filterReady' && IFS.enabled) {
+        if (request.action === 'filterReady' && IFS.checking) {
             for (const m of modules) if (m.retryNow) m.retryNow();
         }
     });
@@ -626,7 +677,7 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
     };
 
     async function checkUrlNow(url, maxOut) {
-        await IFS.engineReady;
+        if (!(await IFS.mayCheck())) return { failed: true };  // not filtered here: never read or sent
         let image = null, imageData = null;
         try {
             image = await IFS.loadImage(url);
@@ -661,7 +712,7 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
     // whole frame + frame-height tiles, ~3 passes for 16:9 — see ondevice/engine.js).
     IFS.checkCanvas = async function (canvas, { mode } = {}) {
         if (!canvas.width || !canvas.height) return { failed: true };  // nothing drawn yet
-        await IFS.engineReady;
+        if (!(await IFS.mayCheck())) return { failed: true };  // not filtered here: never sent
         const size = IFS.fit(canvas.width, canvas.height, SEG_MAX);
         const small = size.w === canvas.width && size.h === canvas.height
             ? canvas : IFS.drawToCanvas(canvas, size.w, size.h);

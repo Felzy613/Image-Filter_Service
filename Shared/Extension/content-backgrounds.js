@@ -54,6 +54,7 @@
     let records = new WeakMap();
     const ownStyle = new WeakMap();  // el -> its style attribute as we last left it
     const retry = new Map();         // el -> { at, delay }: a check failed; probe again later
+    let safetyTimer = null;          // the 10 s safety-net sweep (end of file)
 
     function urlsIn(value) {
         const urls = [];
@@ -506,9 +507,12 @@
 
         setEnabled(on) {
             if (on) {
+                if (!safetyTimer) safetyTimer = setInterval(safetySweep, 10000);
                 scheduleSweep(0);
                 return;
             }
+            clearInterval(safetyTimer);
+            safetyTimer = null;
             for (const el of IFS.queryAll(`[${PINNED}]`)) {
                 const rec = records.get(el);
                 if (rec) for (const prop of Object.keys(rec.pins)) setInline(el, prop, rec.page[prop]);
@@ -529,14 +533,16 @@
     window.addEventListener('load', () => scheduleSweep(0));
     // Safety net for changes nothing tells us about (rules inserted through the CSSOM, …):
     // only what's on or near the screen.
+    // Not on a page that isn't filtered (excluded site): stopped and started by setEnabled above.
     let lastSweepActivity = -1;
     let lastSweepAt = -Infinity;
-    setInterval(() => {
+    function safetySweep() {
         if (document.hidden) return;
         const now = performance.now();
         if (IFS.activity === lastSweepActivity && now - lastSweepAt < 60000) return;  // nothing happened
         lastSweepActivity = IFS.activity;
         lastSweepAt = now;
         scheduleSweep(0, true);
-    }, 10000);
+    }
+    safetyTimer = setInterval(safetySweep, 10000);
 })();
