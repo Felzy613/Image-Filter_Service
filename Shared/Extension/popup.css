@@ -435,6 +435,36 @@ body.keyboard .row-button:focus-visible {
     opacity: 0.7;
 }
 
+/* Check for updates: a row with no screen of its own; its second line says how it went. */
+
+.row-button[aria-disabled="true"] {
+    background: none;
+    cursor: default;
+}
+
+#checkUpdate .row-sub {
+    white-space: normal;
+}
+
+#checkUpdate[aria-disabled="true"] .row-icon svg {
+    animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+    to { transform: rotate(360deg); }
+}
+
+#checkUpdate[data-phase="ready"] .row-sub {
+    color: var(--accent);
+    font-weight: 550;
+}
+
+#checkUpdate[data-phase="failed"] .row-sub,
+#checkUpdate[data-phase="blocked"] .row-sub,
+#checkUpdate[data-phase="no-updater"] .row-sub {
+    color: var(--danger);
+}
+
 /* This website */
 
 .site-card .row {

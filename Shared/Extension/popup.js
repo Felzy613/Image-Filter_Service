@@ -20,7 +20,9 @@
         passwordSet: false,
         excludedSites: [],
         currentHost: '',         // hostname of the active tab ('' for non-web pages)
-        stats: null
+        stats: null,
+        update: null,            // what "Check for updates" last said: {phase, version}
+        updateBusy: false
     };
 
     // Focus rings are for keyboard use (see body.keyboard in the CSS): Safari focuses the first
@@ -485,11 +487,34 @@
         el.facts.hidden = false;
     }
 
+    function describeUpdate({ phase, version }) {
+        switch (phase) {
+            case 'checking': return 'Checking…';
+            case 'downloading': return `Downloading version ${version}…`;
+            case 'up-to-date': return 'You have the latest version';
+            case 'ready': return `Quit Safari to install version ${version}`;
+            case 'blocked': return `Version ${version} couldn’t be installed`;
+            case 'no-updater': return 'The updater isn’t running';
+            default: return 'Couldn’t check. Try again later.';
+        }
+    }
+
+    function renderUpdate() {
+        el.checkUpdate.hidden = !state.configLoaded || state.isIos;
+        // Not `disabled`: that would drop keyboard focus (checkForUpdates ignores a second press).
+        el.checkUpdate.setAttribute('aria-disabled', String(state.updateBusy));
+        el.updateState.hidden = !state.update;
+        if (!state.update) return;
+        el.checkUpdate.dataset.phase = state.update.phase;
+        setText(el.updateState, describeUpdate(state.update));
+    }
+
     function renderAll() {
         renderHero();
         renderSite();
         renderExcluded();
         renderPassword();
+        renderUpdate();
         renderStats();
     }
 
@@ -546,6 +571,57 @@
         }
         renderHero();
     }
+
+    // --- Updates (Mac) ------------------------------------------------------------
+    // The app's background watcher checks, downloads and installs (installing only while Safari
+    // is closed). The button asks it to check now; its progress is then read until it has an
+    // answer. Closing the popup stops the reading, not the check.
+    const UPDATE_POLL_MS = 700;
+    const UPDATE_ANSWER_MS = 5000;           // no new status by then: nothing is listening
+    const UPDATE_WAIT_MS = 15 * 60 * 1000;   // the updater gives a download this long
+
+    const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    function showUpdate(phase, version = '') {
+        state.update = { phase, version };
+        renderUpdate();
+    }
+
+    async function checkForUpdates() {
+        if (state.updateBusy) return;
+        state.updateBusy = true;
+        showUpdate('checking');
+        try {
+            const asked = await browser.runtime.sendMessage({ action: 'checkForUpdates' });
+            if (!asked || !asked.ok) throw new Error('The request was not delivered');
+            const started = Date.now();
+            let answered = false;
+            while (Date.now() - started < UPDATE_WAIT_MS) {
+                await pause(UPDATE_POLL_MS);
+                const status = await browser.runtime.sendMessage({ action: 'updateStatus' });
+                if (!status || !status.ok) throw new Error('No status');
+                // The same number as before asking is old news; `none` is nobody there.
+                answered = answered || (status.phase !== 'none' && status.sequence !== asked.sequence);
+                if (!answered) {
+                    if (Date.now() - started >= UPDATE_ANSWER_MS) return showUpdate('no-updater');
+                    continue;
+                }
+                if (status.phase === 'none') return showUpdate('no-updater');  // it went away
+                if (status.phase === 'idle') continue;
+                showUpdate(status.phase, status.version);
+                if (status.phase !== 'checking' && status.phase !== 'downloading') return;
+            }
+            showUpdate('failed');
+        } catch (error) {
+            console.error('Error checking for updates:', error);
+            showUpdate('failed');
+        } finally {
+            state.updateBusy = false;
+            renderUpdate();
+        }
+    }
+
+    el.checkUpdate.addEventListener('click', checkForUpdates);
 
     // --- Remaining controls -------------------------------------------------------
 

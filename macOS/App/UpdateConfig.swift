@@ -34,6 +34,8 @@ nonisolated enum UpdateConfig {
     static let checkInterval: TimeInterval = 6 * 3600
     /// Time before trying again after a failed check.
     static let retryInterval: TimeInterval = 30 * 60
+    /// A check asked for from the popup this soon after the previous one gets the same answer.
+    static let minRequestInterval: TimeInterval = 10
 
     static let maxArchiveBytes: Int64 = 400 * 1024 * 1024
     static let maxManifestBytes = 256 * 1024

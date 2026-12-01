@@ -120,6 +120,7 @@ for _ in $(seq 1 50); do [ -s "$OUT/port" ] && break; sleep 0.1; done
 
 swiftc -swift-version 5 -o "$OUT/update_tests" \
     macOS/App/UpdateConfig.swift macOS/App/UpdateCore.swift macOS/App/UpdateService.swift \
+    macOS/App/UpdateSignal.swift \
     macOS/Tests/Update/main.swift
 
 mkdir -p "$OUT/work"

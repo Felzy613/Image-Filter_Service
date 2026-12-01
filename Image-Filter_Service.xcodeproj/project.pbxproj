@@ -61,6 +61,13 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		55FE2CF12F2824A600641A75 /* Exceptions for "App" folder in "Image-Filter_Service Extension" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				UpdateSignal.swift,
+			);
+			target = 55FE2CAB2F2824A600641A75 /* Image-Filter_Service Extension */;
+		};
 		7C2F4E10A000000000000020 /* Exceptions for "App" folder in "Image-Filter_Service iOS" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
@@ -103,6 +110,9 @@
 		};
 		55FE2C942F2824A500641A75 /* App */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				55FE2CF12F2824A600641A75 /* Exceptions for "App" folder in "Image-Filter_Service Extension" target */,
+			);
 			path = App;
 			sourceTree = "<group>";
 		};

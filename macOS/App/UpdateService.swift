@@ -112,6 +112,9 @@ nonisolated final class UpdateService: @unchecked Sendable {
 
     static func production() -> UpdateService { UpdateService(Options()) }
 
+    /// Called (from the check's own task) when a newer version starts downloading.
+    var onDownload: (@Sendable (String) -> Void)?
+
     // Test seams.
     var afterSwapHook: ((URL) throws -> Void)?
     var forceFallbackSwap = false
@@ -157,6 +160,21 @@ nonisolated final class UpdateService: @unchecked Sendable {
         return (state.lastAttempt, state.lastAttemptSucceeded)
     }
 
+    /// What to tell someone who asked for a check (the popup's "Check for updates", UpdateSignal).
+    func report(after result: Result<CheckOutcome, Error>) -> (phase: UpdateSignal.Phase, version: String) {
+        switch result {
+        case .success(.upToDate):
+            return (.upToDate, options.currentVersion)
+        case .success(.staged(let version)):
+            let givenUp = loadState().failedInstalls[version, default: 0] >= UpdateConfig.maxInstallAttempts
+            return (givenUp ? .blocked : .ready, version)
+        case .failure:
+            // Offline now, but an earlier check already downloaded one: that still installs.
+            if let waiting = pendingVersion { return (.ready, waiting) }
+            return (.failed, "")
+        }
+    }
+
     // MARK: Check + stage
 
     func checkAndStage() async throws -> CheckOutcome {
@@ -190,6 +208,7 @@ nonisolated final class UpdateService: @unchecked Sendable {
         }
 
         log("update \(manifest.version) found (running \(options.currentVersion)); downloading")
+        onDownload?(manifest.version)
         let zip = options.root.appendingPathComponent("download", isDirectory: true).appendingPathComponent(manifest.asset)
         try fm.createDirectory(at: zip.deletingLastPathComponent(), withIntermediateDirectories: true)
         try await download(manifest, to: zip)

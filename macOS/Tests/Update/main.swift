@@ -361,5 +361,69 @@ do {
     do { _ = try svc.installPending(); check(false, "install with nothing staged must throw") } catch {}
 }
 
+// MARK: - "Check for updates" in the popup (UpdateSignal and report(after:))
+
+// (A plain function: top-level code is async, where a semaphore wait is flagged.)
+func arrived(_ semaphore: DispatchSemaphore) -> Bool { semaphore.wait(timeout: .now() + 5) == .success }
+
+for sample in [UpdateSignal.Status(phase: .idle, sequence: 0),
+               UpdateSignal.Status(phase: .ready, sequence: 65535, version: "1.11.7"),
+               UpdateSignal.Status(phase: .upToDate, sequence: 1, version: "255.65535.65535"),
+               UpdateSignal.Status(phase: .blocked, sequence: 300, version: "2.0.1")] {
+    check(UpdateSignal.Status(packed: sample.packed) == sample, "status survives packing: \(sample)")
+}
+check(UpdateSignal.Status(packed: 0) == UpdateSignal.Status(phase: .none), "no state reads as nobody listening")
+check(UpdateSignal.Status(packed: UInt64(200) << 56).phase == .none, "an unknown phase reads as none")
+check(UpdateSignal.Status(packed: UpdateSignal.Status(phase: .ready, version: "1.2").packed).version == "1.2.0", "short versions are padded")
+check(UpdateSignal.Status(phase: .upToDate, version: "1.2.3").message["phase"] as? String == "up-to-date", "popup phase name")
+
+do {
+    let id = "test.ifs.signal.\(getpid())"
+    let (requestName, statusName) = ("\(id).check", "\(id).status")
+    check(UpdateSignal.currentStatus(name: statusName).phase == .none, "nobody listening yet")
+    let heard = DispatchSemaphore(value: 0)
+    var listener: UpdateSignal.Listener? = UpdateSignal.Listener(
+        requestName: requestName, statusName: statusName,
+        queue: DispatchQueue(label: "test.signal")) { heard.signal() }
+    let idle = UpdateSignal.currentStatus(name: statusName)
+    check(idle.phase == .idle, "listening: idle, got \(idle)")
+    check(UpdateSignal.requestCheck(name: requestName), "request posted")
+    check(arrived(heard), "the listener hears the request")
+    listener?.publish(.ready, version: "1.11.7")
+    let ready = UpdateSignal.currentStatus(name: statusName)
+    check(ready.phase == .ready && ready.version == "1.11.7" && ready.sequence == idle.sequence &+ 1, "published status is read back: \(ready)")
+    listener?.repeatLast()
+    let again = UpdateSignal.currentStatus(name: statusName)
+    check(again.phase == .ready && again.sequence == ready.sequence &+ 1, "repeating bumps the sequence: \(again)")
+    listener = nil
+    check(UpdateSignal.currentStatus(name: statusName).phase == .none, "gone with the listener")
+}
+
+do {
+    final class Seen: @unchecked Sendable { var versions: [String] = [] }
+    let seen = Seen()
+    let (svc, _, _) = makeService("ok")
+    svc.onDownload = { seen.versions.append($0) }
+    let outcome = try? await svc.checkAndStage()
+    check(seen.versions == ["1.0.1"], "download is announced once: \(seen.versions)")
+    check(svc.report(after: .success(outcome ?? .upToDate)) == (.ready, "1.0.1"), "staged -> ready")
+    _ = try? await svc.checkAndStage()
+    check(seen.versions == ["1.0.1"], "an already downloaded update is not announced again")
+    check(svc.report(after: .failure(UpdateError.network("offline"))) == (.ready, "1.0.1"), "offline with one waiting -> still ready")
+}
+do {
+    let (svc, _, _) = makeService("same")
+    check(svc.report(after: .success(.upToDate)) == (.upToDate, "1.0.0"), "up to date reports the running version")
+    check(svc.report(after: .failure(UpdateError.network("offline"))) == (.failed, ""), "offline -> failed")
+}
+do {
+    // Installing fails every time: after the last attempt the popup must not promise an install.
+    let (svc, _, _) = makeService("ok")
+    svc.afterSwapHook = { _ in throw UpdateError.installFailed("test") }
+    _ = try? await svc.checkAndStage()
+    for _ in 0..<UpdateConfig.maxInstallAttempts { _ = try? svc.installPending() }
+    check(svc.report(after: .success(.staged(version: "1.0.1"))) == (.blocked, "1.0.1"), "given up -> blocked")
+}
+
 print(failures == 0 ? "All update tests passed." : "\(failures) update test(s) failed.")
 exit(failures == 0 ? 0 : 1)

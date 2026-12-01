@@ -36,6 +36,9 @@
             : [];
     }
 
+    // Safari sends native messages to the containing app's extension whatever the name says.
+    const NATIVE_APP_ID = 'FelzyTech.Image-Filter-Service';
+
     // Statistics
     const stats = {
         processed: 0,
@@ -498,6 +501,21 @@
                 }
                 sendResponse({ success: true });
             }).catch(error => sendResponse({ success: false, error: error && error.message }));
+            return true; // Will respond asynchronously
+        }
+
+        // The popup's "Check for updates" (Mac only: iPhone/iPad update through the App Store).
+        // The native handler passes it to the app's watcher, which does the checking and
+        // installing; this only asks and reports (see macOS/App/UpdateSignal.swift).
+        if (request.action === 'checkForUpdates' || request.action === 'updateStatus') {
+            configReady.then(() => {
+                if (!isLockedDown()) return { ok: false };
+                return browser.runtime.sendNativeMessage(NATIVE_APP_ID, { command: request.action });
+            }).then(answer => sendResponse(answer || { ok: false }))
+              .catch(error => {
+                  log('Could not reach the updater:', error && error.message);
+                  sendResponse({ ok: false });
+              });
             return true; // Will respond asynchronously
         }
 

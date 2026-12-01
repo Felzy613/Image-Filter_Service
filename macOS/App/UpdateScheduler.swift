@@ -6,8 +6,9 @@
 //  an argument name kept from when the watcher also ran the filter server).
 //
 //  It is invisible on purpose: no window, no notice, no sound, no Dock icon. The only trace of an
-//  update is that the version number shown in the extension's popup goes up. So:
-//    - checking and downloading happen quietly in the background, whenever;
+//  update is that the version number shown in the extension's popup goes up. (The one exception is
+//  asked for: "Check for updates" in that popup, which shows what this says, see UpdateSignal.) So:
+//    - checking and downloading happen quietly in the background, whenever (or at once, on request);
 //    - the verified update is only INSTALLED while no Safari window and no Safari web app is open
 //      (UpdateGate), which means Safari restarts on the new version and no page is ever swapped out
 //      from under the user. If Safari is open for days, the update just waits;
@@ -27,6 +28,8 @@ final class UpdateScheduler {
     private var working = false
     private let startedAt = Date()
     private var nextInstallAttempt = Date.distantPast
+    private var requests: UpdateSignal.Listener?
+    private var lastRequestedCheck = Date.distantPast
 
     init(service: UpdateService, safariRunning: @escaping () -> Bool) {
         self.service = service
@@ -37,6 +40,11 @@ final class UpdateScheduler {
         if let why = service.disabledReason {
             logger.info("Self-update is off: \(why, privacy: .public)")
             return
+        }
+        // "Check for updates" in the extension's popup.
+        requests = UpdateSignal.Listener { [weak self] in self?.checkRequested() }
+        service.onDownload = { [weak self] version in
+            DispatchQueue.main.async { self?.requests?.publish(.downloading, version: version) }
         }
         // One cheap tick a minute (a clock comparison and a small file read) covers every case:
         // a check that is due, an install that was waiting for Safari to close, a retry.
@@ -73,17 +81,37 @@ final class UpdateScheduler {
         }
     }
 
+    /// Someone pressed "Check for updates": check now, whether or not one is due. The same trust
+    /// rules apply, and it still installs only while Safari is closed.
+    private func checkRequested() {
+        let justAsked = Date().timeIntervalSince(lastRequestedCheck) < UpdateConfig.minRequestInterval
+        if working || justAsked {
+            requests?.repeatLast()   // a running check's progress and result follow
+            return
+        }
+        lastRequestedCheck = Date()
+        check()
+    }
+
     private func canInstallNow() -> Bool {
         UpdateGate.canInstallNow(safariRunning: safariRunning())
     }
 
     private func check() {
         working = true
+        requests?.publish(.checking)
         let service = self.service
         Task.detached(priority: .utility) {
-            _ = try? await service.checkAndStage()     // failures are logged and retried by the service state
+            let result: Result<UpdateService.CheckOutcome, Error>
+            do {
+                result = .success(try await service.checkAndStage())
+            } catch {
+                result = .failure(error)               // logged and retried by the service state
+            }
+            let report = service.report(after: result)
             await MainActor.run { [weak self] in
                 self?.working = false
+                self?.requests?.publish(report.phase, version: report.version)
                 self?.tick()                           // install right away if Safari happens to be closed
             }
         }

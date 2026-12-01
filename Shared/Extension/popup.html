@@ -80,6 +80,16 @@
                         <span class="row-value" id="activityCount"></span>
                         <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
                     </button>
+                    <!-- Mac only: iPhone/iPad update through the App Store. -->
+                    <button type="button" class="row row-button" id="checkUpdate" hidden>
+                        <span class="row-icon" aria-hidden="true">
+                            <svg viewBox="0 0 24 24"><path d="M18.5 12a6.5 6.5 0 1 1-2-4.7"/><path d="M17.2 3.8v3.9h-3.9"/></svg>
+                        </span>
+                        <span class="row-text">
+                            <span class="row-title">Check for updates</span>
+                            <span class="row-sub" id="updateState" role="status" hidden></span>
+                        </span>
+                    </button>
                 </nav>
             </div>
         </main>
