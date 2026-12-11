@@ -94,13 +94,13 @@ window.H = (() => {
 // ---------- stub of the extension API ----------
 window.browser = {
   runtime: { sendMessage: () => Promise.resolve({ success: true, engine: 'server', isEnabled: true, platform: 'mac', filtered: false, containsSkin: false }), onMessage: { addListener() {} } },
-  storage: { local: { get: () => Promise.resolve({ platform: 'mac', excludedSites: new URLSearchParams(location.search).get('excluded') ? [location.hostname] : [] }) } }
+  storage: { local: { get: () => Promise.resolve({ platform: 'mac', exclusions: new URLSearchParams(location.search).get('excluded') ? [{ match: location.hostname, until: 0 }] : [] }) } }
 };
 </script>
 <script>
   const Q = new URLSearchParams(location.search), SRC = Q.get('src') || '/Shared/Extension', EXT = Q.get('ext') || 'current';
   H.st.loading = true;
-  for (const f of ['content-core.js','content.js','content-elements.js','content-backgrounds.js','content-video.js'])
+  for (const f of ['exclusions.js','content-core.js','content.js','content-elements.js','content-backgrounds.js','content-video.js'])
     document.write('<script src="' + SRC + '/' + f + '"><\/script>');
   document.write('<script>H.st.loading = false<\/script>');
 </script>

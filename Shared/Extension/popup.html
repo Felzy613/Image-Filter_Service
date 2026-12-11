@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="popup.css">
 </head>
 <body class="loading">
-    <!-- Three screens: main (status + this website), excluded websites, activity.
+    <!-- Three screens: main (status + this page), unblocked websites and pages, activity.
          popup.js shows one at a time. -->
     <div class="app" id="app">
 
@@ -41,8 +41,9 @@
                     </label>
                 </section>
 
-                <!-- The thing people do most: this website on or off. -->
-                <section class="card site-card" id="siteCard" aria-label="This website">
+                <!-- The thing people do most: this page filtered or not. Switching it off asks what
+                     to unblock (this page or the whole website) and for how long. -->
+                <section class="card site-card" id="siteCard" aria-label="This page">
                     <div class="row">
                         <span class="badge" aria-hidden="true">
                             <span class="badge-letter" id="siteLetter"></span>
@@ -68,7 +69,7 @@
                         <span class="row-icon" aria-hidden="true">
                             <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M6 6l12 12"/></svg>
                         </span>
-                        <span class="row-text"><span class="row-title">Excluded websites</span></span>
+                        <span class="row-text"><span class="row-title">Unblocked</span></span>
                         <span class="row-value" id="excludedCount"></span>
                         <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
                     </button>
@@ -94,23 +95,24 @@
             </div>
         </main>
 
-        <!-- ============ Excluded websites ============ -->
+        <!-- ============ Unblocked websites and pages ============ -->
         <section class="screen" id="screen-excluded" hidden>
             <header class="sub-header">
                 <button type="button" class="back" data-back>
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
                     Back
                 </button>
-                <h1 data-title tabindex="-1">Excluded websites</h1>
+                <h1 data-title tabindex="-1">Unblocked</h1>
             </header>
 
             <div class="screen-body">
-                <p class="intro">Pictures on these websites, and their subdomains, are shown without filtering.</p>
+                <p class="intro">Shown without filtering. A website includes its subdomains; end an address with * for every page under it (example.com/news/*).</p>
 
                 <form class="add-form" id="excludeForm" novalidate>
                     <input type="text" id="excludeInput" inputmode="url" autocapitalize="off"
-                           autocorrect="off" spellcheck="false" placeholder="example.com"
-                           aria-label="Website to exclude">
+                           autocorrect="off" spellcheck="false" placeholder="Website or page"
+                           aria-label="Website or page to unblock">
+                    <select id="excludeDuration" aria-label="For how long"></select>
                     <button type="submit" class="btn btn-primary">Add</button>
                 </form>
                 <p class="form-error" id="excludeError" role="alert" hidden></p>
@@ -122,11 +124,11 @@
                         <path d="M12 3l7.5 3v5.2c0 4.6-3.1 8.2-7.5 9.8-4.4-1.6-7.5-5.2-7.5-9.8V6z"/>
                         <path d="M8.6 12.2l2.3 2.3 4.5-4.7"/>
                     </svg>
-                    <strong>Nothing excluded</strong>
+                    <strong>Nothing unblocked</strong>
                     <span>Every website is filtered.</span>
                 </div>
 
-                <!-- Mac only: excluding a website needs this password. -->
+                <!-- Mac only: unblocking a website or page needs this password. -->
                 <section class="card password-card" id="passwordCard" data-set="false" hidden>
                     <div class="row">
                         <span class="row-text">
@@ -177,7 +179,7 @@
         </section>
     </div>
 
-    <!-- Confirmation / password prompt (filled in by popup.js) -->
+    <!-- Confirmation / password / unblock prompt (filled in by popup.js) -->
     <div class="dialog-backdrop" id="dialog" hidden>
         <form class="dialog" id="dialogForm" role="dialog" aria-modal="true"
               aria-labelledby="dialogTitle" autocomplete="off">
@@ -192,9 +194,10 @@
         </form>
     </div>
 
-    <!-- Short confirmations ("example.com excluded") -->
+    <!-- Short confirmations ("This page won't be filtered for 1 hour") -->
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
+    <script src="exclusions.js"></script>
     <script src="popup.js"></script>
 </body>
 </html>

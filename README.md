@@ -20,7 +20,7 @@ An image is only ever shown once the exact picture it displays has been checked:
 - MediaPipe `selfie_multiclass_256x256` model detects face-skin and body-skin regions, with tiled detection that finds people who are small in the frame
 - Grey overlay applied over detected skin pixels; hair, clothes, and background untouched
 - Runs entirely in Safari: the model and runtime (~27 MB) ship inside the extension, on the GPU (WebGL2) with a CPU fallback
-- Popup UI (iPhone/iPad: enable/disable; Mac: always on, password to exclude a website)
+- Popup UI (iPhone/iPad: enable/disable; Mac: always on, password to unblock): unblock one page or a whole website for 15 minutes, 1 hour, 1 day, 1 week or always; filtering comes back on its own when the time is up
 - On the Mac, a small background app keeps the extension switched on and installs updates silently
 
 ## Requirements
@@ -84,7 +84,7 @@ Remove it with `launchctl unload ~/Library/LaunchAgents/com.imagefilter.server.p
 | Key | Default | Description |
 |---|---|---|
 | `isEnabled` | `true` | Whether filtering is active. iPhone/iPad only: on the Mac filtering is always on and this is ignored |
-| `excludedSites` | `[]` | Websites that are not filtered (each entry covers its subdomains). On the Mac, adding one needs the exclusion password |
+| `exclusions` | `[]` | Unblocked websites (with their subdomains), pages, and groups of pages (`example.com/news/*`), each until a set time or always. On the Mac, unblocking anything more needs the exclusion password |
 | `passwordRecord` | — | Mac only: salted PBKDF2 hash of the exclusion password (set from the popup) |
 
 ## Project Structure

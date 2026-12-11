@@ -13,27 +13,18 @@
         // Always 'device' (kept in the config the popup and content scripts read).
         engine: 'device',
         platform: null,
-        // Hostnames the user chose not to filter (no "www.", lowercase). An entry also
-        // covers its subdomains. Matched against the top-level page in content.js.
-        excludedSites: []
+        // Websites and pages the user chose not to filter, each for a while or always:
+        // [{ match, until }] (exclusions.js says what a rule means). Matched against the
+        // top-level page in content.js.
+        exclusions: []
     };
 
-    // "https://www.Example.com/path" -> "example.com". Returns '' if it isn't a hostname.
-    function normalizeSite(value) {
-        let host = String(value || '').trim().toLowerCase();
-        if (!host) return '';
-        try {
-            host = new URL(/^[a-z][a-z0-9+.-]*:\/\//.test(host) ? host : 'http://' + host).hostname;
-        } catch {
-            return '';
-        }
-        host = host.replace(/^\*\./, '').replace(/^www\./, '').replace(/\.$/, '');
-        return /^[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(host) || /^\[[0-9a-f:.]+\]$/.test(host) ? host : '';
-    }
-    function normalizeSiteList(list) {
-        return Array.isArray(list)
-            ? [...new Set(list.map(normalizeSite).filter(Boolean))].sort()
-            : [];
+    // exclusions.js (loaded before this file, see the manifest): the one copy of the rules.
+    const Rules = globalThis.IFSRules;
+    // The list without rules that have ended (they count nowhere; this keeps storage short).
+    function currentExclusions() {
+        config.exclusions = Rules.normalizeRules(config.exclusions);
+        return config.exclusions;
     }
 
     // Safari sends native messages to the containing app's extension whatever the name says.
@@ -168,18 +159,12 @@
         }
     }
 
-    // Sites in `next` that `current` doesn't cover — what the password guards. (Taking a
-    // site off the list makes filtering stricter, so that never asks for it.)
-    function addedSites(current, next) {
-        return next.filter(site => !current.includes(site));
-    }
-
     // Load configuration from storage
     async function loadConfig() {
         config.platform = await getPlatformOs();
         try {
             const result = await browser.storage.local.get([
-                'isEnabled', 'excludedSites', 'serverUrl', 'engine', 'tabCheckLog', 'reopenedTabs',
+                'isEnabled', 'exclusions', 'excludedSites', 'serverUrl', 'engine', 'tabCheckLog', 'reopenedTabs',
                 'passwordRecord', 'passwordFailures', 'passwordLockedUntil'
             ]);
             // On the Mac a stored "off" (from before the switch was removed) is ignored and put
@@ -197,7 +182,18 @@
                 .filter(key => result[key] !== undefined);
             if (leftovers.length) browser.storage.local.remove(leftovers).catch(() => {});
             browser.storage.local.set({ platform: config.platform }).catch(() => {});
-            config.excludedSites = normalizeSiteList(result.excludedSites);
+            // Before 1.13 the list was `excludedSites`: website names, always. They become
+            // permanent website rules.
+            const stored = Array.isArray(result.exclusions) ? result.exclusions
+                : Array.isArray(result.excludedSites) ? result.excludedSites : [];
+            config.exclusions = Rules.normalizeRules(stored);
+            if (result.excludedSites !== undefined ||
+                JSON.stringify(result.exclusions) !== JSON.stringify(config.exclusions)) {
+                // Written before the old key goes, so a failure in between loses nothing.
+                browser.storage.local.set({ exclusions: config.exclusions })
+                    .then(() => result.excludedSites !== undefined && browser.storage.local.remove('excludedSites'))
+                    .catch(() => {});
+            }
             passwordRecord = result.passwordRecord && result.passwordRecord.hash ? result.passwordRecord : null;
             passwordFailures = Number(result.passwordFailures) || 0;
             passwordLockedUntil = Number(result.passwordLockedUntil) || 0;
@@ -213,7 +209,7 @@
         try {
             await browser.storage.local.set({
                 isEnabled: config.isEnabled,
-                excludedSites: config.excludedSites
+                exclusions: config.exclusions
             });
         } catch (error) {
             log('Error saving config:', error);
@@ -223,7 +219,7 @@
     // Resolves once the persisted settings are loaded. Safari unloads this page when it is idle,
     // and the message that wakes it is delivered immediately — before storage has been read —
     // so anything that depends on config must wait for this first, or it runs against the
-    // built-in defaults (ignoring the "disabled" toggle on iOS, an empty excluded list).
+    // built-in defaults (ignoring the "disabled" toggle on iOS, an empty list of exclusions).
     const configReady = loadConfig();
 
     // --- The filter engine ---------------------------------------------------------
@@ -414,6 +410,25 @@
             return true;
         }
         
+        // A frame that isn't the top page can't read the address of the page it is in when that
+        // page is another site, and only the address says whether a page rule covers it. Asked
+        // only on websites that have page rules (content.js).
+        if (request.action === 'getTopUrl') {
+            sendResponse({ url: (sender && sender.tab && sender.tab.url) || '' });
+            return false;
+        }
+
+        // The top page's address changed without loading a new page (a web app navigating):
+        // tell every frame of that tab, which may now be (or no longer be) on an unblocked page.
+        // Sent by the top frame, only on websites that have page rules.
+        if (request.action === 'topUrlChanged') {
+            if (sender && sender.tab && sender.frameId === 0 && typeof request.url === 'string') {
+                browser.tabs.sendMessage(sender.tab.id, { action: 'topUrlChanged', url: request.url })
+                    .catch(() => {});
+            }
+            return false;
+        }
+
         if (request.action === 'getStats') {
             sendResponse(stats);
             return false;
@@ -422,20 +437,21 @@
         if (request.action === 'updateConfig') {
             // Wait for the initial load so it can't overwrite what we set here afterwards.
             configReady.then(async () => {
-                if (request.excludedSites !== undefined) {
-                    const next = normalizeSiteList(request.excludedSites);
-                    // On the Mac, excluding a website needs the password. Nothing in this
-                    // request is applied if it's wrong.
-                    if (isLockedDown() && addedSites(config.excludedSites, next).length > 0) {
+                if (request.exclusions !== undefined) {
+                    const next = Rules.normalizeRules(request.exclusions);
+                    // On the Mac, unblocking anything more — a new website or page, or a later
+                    // end for one already unblocked — needs the password. Nothing in this
+                    // request is applied if it's wrong. (Removing or shortening never asks.)
+                    if (isLockedDown() && Rules.widenedRules(currentExclusions(), next).length > 0) {
                         const check = await checkPassword(request.password);
                         if (!check.ok) {
                             sendResponse({ success: false, error: check.error,
                                            retryAfterMs: check.retryAfterMs,
-                                           excludedSites: config.excludedSites });
+                                           exclusions: currentExclusions() });
                             return;
                         }
                     }
-                    config.excludedSites = next;
+                    config.exclusions = next;
                 }
                 // The Mac has no off switch: filtering is always on.
                 if (request.isEnabled !== undefined && !isLockedDown()) {
@@ -449,22 +465,23 @@
                         browser.tabs.sendMessage(tab.id, {
                             action: 'updateConfig',
                             isEnabled: config.isEnabled,
-                            excludedSites: config.excludedSites
+                            exclusions: config.exclusions
                         }).catch(() => {
                             // Tab might not have content script
                         });
                     });
                 });
 
-                sendResponse({ success: true, excludedSites: config.excludedSites });
+                sendResponse({ success: true, exclusions: config.exclusions });
             }).catch(error => sendResponse({ success: false, error: error && error.message,
-                                             excludedSites: config.excludedSites }));
+                                             exclusions: config.exclusions }));
             return true; // Will respond asynchronously
         }
 
         if (request.action === 'getConfig') {
             configReady.then(() => sendResponse({
                 ...config,
+                exclusions: currentExclusions(),
                 // Never the hash itself: just whether the Mac's password gate exists.
                 passwordRequired: isLockedDown(),
                 passwordSet: !!passwordRecord

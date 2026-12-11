@@ -1,6 +1,7 @@
 // Image Filter Service - Popup Script
-// Three screens (main, excluded websites, activity), one `state` object, one render function
-// per area. The background page owns the real settings; this only shows and changes them.
+// Three screens (main, unblocked websites and pages, activity), one `state` object, one render
+// function per area. The background page owns the real settings; this only shows and changes
+// them. What a rule means is in exclusions.js (IFSRules), shared with the background and pages.
 
 (function() {
     'use strict';
@@ -10,6 +11,8 @@
         Array.from(document.querySelectorAll('[id]'), node => [node.id, node])
     );
 
+    const Rules = globalThis.IFSRules;
+
     const state = {
         loadFailed: false,
         configLoaded: false,
@@ -18,8 +21,10 @@
         engineOk: null,          // null until the first check answers
         passwordRequired: false, // true on the Mac
         passwordSet: false,
-        excludedSites: [],
+        exclusions: [],          // [{ match, until }]: unblocked websites and pages (active ones)
         currentHost: '',         // hostname of the active tab ('' for non-web pages)
+        currentUrl: '',          // its address
+        currentPage: null,       // Rules.pageOf(currentUrl)
         stats: null,
         update: null,            // what "Check for updates" last said: {phase, version}
         updateBusy: false
@@ -103,10 +108,12 @@
     el.goActivity.addEventListener('click', () => goTo('activity', el.goActivity));
     document.querySelectorAll('[data-back]').forEach(button => button.addEventListener('click', goBack));
 
-    // --- Prompt (password / confirmation) -----------------------------------------
-    // On the Mac, excluding a website needs a password. The background checks it (this popup
-    // only collects it): see background.js. openDialog() resolves true once `submit` reports
-    // success, false if the person cancels. With no `fields` it is a plain confirmation.
+    // --- Prompt (password / choices / confirmation) --------------------------------
+    // On the Mac, unblocking a website or page needs a password. The background checks it (this
+    // popup only collects it): see background.js. openDialog() resolves true once `submit`
+    // reports success, false if the person cancels. With no `fields` it is a plain confirmation.
+    // A field is a password box, or with `options` a row of choices (radio buttons) whose
+    // `describe(value)` line under it says what the chosen one means.
 
     function describeError(response) {
         switch (response && response.error) {
@@ -133,7 +140,9 @@
             setFormError(el.dialogError, '');
             el.dialogFields.textContent = '';
 
-            const inputs = fields.map(({ key, label, hint, isNew }) => {
+            const inputs = fields.map(field => {
+                if (field.options) return addChoiceField(field);
+                const { key, label, hint, isNew } = field;
                 const group = document.createElement('div');
                 group.className = 'form-group';
                 const input = document.createElement('input');
@@ -155,12 +164,15 @@
                     group.appendChild(hintEl);
                 }
                 el.dialogFields.appendChild(group);
-                return { key, input };
+                return { key, input, value: () => input.value };
             });
+            const passwords = inputs.filter(entry => entry.input);
 
             el.app.inert = true;  // nothing behind the prompt can be reached while it is open
             el.dialog.hidden = false;
-            (inputs.length ? inputs[0].input : el.dialogOk).focus();
+            // The choices start on sensible defaults: the password is what needs typing.
+            (passwords.length ? passwords[0].input
+                : inputs.length ? inputs[0].focusTarget() : el.dialogOk).focus();
 
             const close = result => {
                 el.dialog.hidden = true;
@@ -178,7 +190,7 @@
 
             el.dialogForm.onsubmit = async event => {
                 event.preventDefault();
-                const values = Object.fromEntries(inputs.map(({ key, input }) => [key, input.value]));
+                const values = Object.fromEntries(inputs.map(({ key, value }) => [key, value()]));
                 el.dialogOk.disabled = true;
                 try {
                     const result = await submit(values);
@@ -187,8 +199,8 @@
                         return;
                     }
                     setFormError(el.dialogError, result.error);
-                    inputs.forEach(({ input }) => { input.value = ''; });
-                    if (inputs.length) inputs[0].input.focus();
+                    passwords.forEach(({ input }) => { input.value = ''; });
+                    if (passwords.length) passwords[0].input.focus();
                 } catch (error) {
                     console.error('Dialog failed:', error);
                     setFormError(el.dialogError, 'Something went wrong. Try again.');
@@ -199,6 +211,49 @@
         });
     }
 
+    // A row of choices: radio buttons drawn as buttons, one always chosen.
+    let choiceCount = 0;
+    function addChoiceField({ key, label, options, value, describe }) {
+        const group = document.createElement('fieldset');
+        group.className = 'form-group choice';
+        const legend = document.createElement('legend');
+        legend.textContent = label;
+        const row = document.createElement('div');
+        row.className = 'choices';
+        row.dataset.count = String(options.length);
+        const name = 'dialog-' + key + '-' + (++choiceCount);
+        const radios = options.map(option => {
+            const item = document.createElement('label');
+            item.className = 'choice-item';
+            const radio = document.createElement('input');
+            radio.type = 'radio';
+            radio.name = name;
+            radio.value = option.value;
+            radio.checked = option.value === value;
+            const text = document.createElement('span');
+            text.textContent = option.label;
+            item.append(radio, text);
+            row.appendChild(item);
+            return radio;
+        });
+        if (!radios.some(radio => radio.checked)) radios[0].checked = true;
+        group.append(legend, row);
+        let detail = null;
+        const current = () => (radios.find(radio => radio.checked) || radios[0]).value;
+        if (describe) {
+            detail = document.createElement('p');
+            detail.className = 'field-hint choice-detail';
+            detail.id = name + '-detail';
+            group.setAttribute('aria-describedby', detail.id);
+            group.appendChild(detail);
+            const update = () => { detail.textContent = describe(current()); };
+            radios.forEach(radio => radio.addEventListener('change', update));
+            update();
+        }
+        el.dialogFields.appendChild(group);
+        return { key, value: current, focusTarget: () => radios.find(radio => radio.checked) || radios[0] };
+    }
+
     // Create or change the exclusion password. Resolves with the new password once it is
     // saved (so the caller can use it straight away), or null if cancelled.
     async function openPasswordDialog(intro) {
@@ -206,7 +261,7 @@
         let saved = null;
         const ok = await openDialog({
             title: changing ? 'Change password' : 'Set a password',
-            text: intro || (changing ? '' : 'You’ll need this password to stop filtering a website.'),
+            text: intro || (changing ? '' : 'You’ll need this password to unblock a website or page.'),
             fields: [
                 ...(changing ? [{ key: 'current', label: 'Current password' }] : []),
                 { key: 'password', label: 'New password', hint: 'At least 6 characters', isNew: true },
@@ -234,47 +289,34 @@
 
     el.passwordButton.addEventListener('click', () => { openPasswordDialog(); });
 
-    // --- Excluded websites --------------------------------------------------------
-    // Same rules as normalizeSite() in background.js (which re-checks whatever we send):
-    // "https://www.Example.com/path" -> "example.com"; '' if it isn't a hostname.
-    function normalizeSite(value) {
-        let host = String(value || '').trim().toLowerCase();
-        if (!host) return '';
-        try {
-            host = new URL(/^[a-z][a-z0-9+.-]*:\/\//.test(host) ? host : 'http://' + host).hostname;
-        } catch {
-            return '';
-        }
-        host = host.replace(/^\*\./, '').replace(/^www\./, '').replace(/\.$/, '');
-        return /^[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(host) || /^\[[0-9a-f:.]+\]$/.test(host) ? host : '';
-    }
-    const covers = (site, host) => host === site || host.endsWith('.' + site);
+    // --- Unblocked websites and pages ---------------------------------------------
 
-    // Returns the background's answer; `success === false` means it refused (wrong password…)
-    // and the list is unchanged.
-    async function saveExcluded(list, password) {
+    // Saves the whole list. Returns the background's answer; `success === false` means it
+    // refused (wrong password…) and nothing changed.
+    async function saveRules(list, password) {
         const response = await browser.runtime.sendMessage({
-            action: 'updateConfig', excludedSites: list, password: password
+            action: 'updateConfig', exclusions: list, password: password
         });
-        state.excludedSites = (response && response.excludedSites) || list;
+        if (response && Array.isArray(response.exclusions)) state.exclusions = response.exclusions;
+        else if (!response || response.success !== false) state.exclusions = Rules.normalizeRules(list);
         renderExcluded();
         renderSite();
         return response || { success: true };
     }
 
-    // Adding a website: asks for the password first on the Mac, and on the very first use
-    // there makes one on the spot and uses it. Resolves true if `list` was saved.
-    // (iPhone/iPad have no password: it saves straight away.)
-    async function saveExclusionWithPassword(list) {
+    // Unblocking more (a new website or page, or longer): asks for the password first on the
+    // Mac, and on the very first use there makes one on the spot and uses it. Resolves true if
+    // `list` was saved. (iPhone/iPad have no password: it saves straight away.)
+    async function saveUnblockWithPassword(list) {
         if (!state.passwordRequired) {
-            await saveExcluded(list);
+            await saveRules(list);
             return true;
         }
         if (!state.passwordSet) {
             const password = await openPasswordDialog(
-                'Set a password first. You’ll need it whenever you stop filtering a website.');
+                'Set a password first. You’ll need it whenever you unblock a website or page.');
             if (password === null) return false;
-            const response = await saveExcluded(list, password);
+            const response = await saveRules(list, password);
             if (response.success === false) {
                 toast(describeError(response), 'error');
                 return false;
@@ -283,11 +325,11 @@
         }
         return openDialog({
             title: 'Password needed',
-            text: 'Enter the password to stop filtering a website.',
+            text: 'Enter the password to unblock this.',
             fields: [{ key: 'password', label: 'Password' }],
-            confirmLabel: 'Exclude',
+            confirmLabel: 'Unblock',
             submit: async ({ password }) => {
-                const response = await saveExcluded(list, password);
+                const response = await saveRules(list, password);
                 return response.success === false
                     ? { ok: false, error: describeError(response) }
                     : { ok: true };
@@ -295,53 +337,131 @@
         });
     }
 
+    // " for 1 hour", or '' for always.
+    function forHowLong(ms) {
+        const choice = Rules.DURATIONS.find(d => d.ms === ms);
+        return ms && choice ? ' for ' + choice.label.toLowerCase() : '';
+    }
+    function untilFor(ms) {
+        return ms ? Date.now() + ms : 0;
+    }
+
+    // "Filter this page" switched off: what (this page or the whole website) and for how long,
+    // plus the password on the Mac, in one prompt. It always starts on the narrowest useful
+    // choice (this page, 1 hour), never on whatever was picked last time.
+    async function unblockCurrent() {
+        const site = Rules.normalizeHost(state.currentHost);
+        const pageMatch = Rules.pageMatchFor(state.currentUrl);
+        if (!site) return false;
+        let password;  // undefined: asked in the prompt (or not needed)
+        if (state.passwordRequired && !state.passwordSet) {
+            password = await openPasswordDialog(
+                'Set a password first. You’ll need it whenever you unblock a website or page.');
+            if (password === null) return false;
+        }
+        const scopes = [
+            ...(pageMatch ? [{ value: 'page', label: 'This page' }] : []),
+            { value: 'site', label: 'Whole website' }
+        ];
+        const describeScope = value => value === 'site'
+            ? `All of ${site}, its subdomains too`
+            : Rules.describeMatch(pageMatch).kind === 'Home page'
+                ? `Only the home page of ${site}`
+                : pageMatch;
+        let saved = null;
+        const ok = await openDialog({
+            title: 'Stop filtering',
+            fields: [
+                { key: 'scope', label: 'Unblock', options: scopes,
+                  value: 'page', describe: describeScope },
+                { key: 'duration', label: 'For how long',
+                  options: Rules.DURATIONS.map(d => ({ value: String(d.ms), label: d.short })),
+                  value: String(60 * 60000) },
+                ...(state.passwordRequired && password === undefined ? [{ key: 'password', label: 'Password' }] : [])
+            ],
+            confirmLabel: 'Unblock',
+            submit: async values => {
+                const match = values.scope === 'site' || !pageMatch ? site : pageMatch;
+                const ms = Number(values.duration) || 0;
+                const rule = { match, until: untilFor(ms) };
+                const list = [...state.exclusions.filter(r => r.match !== match), rule];
+                const response = await saveRules(list, password === undefined ? values.password : password);
+                if (response.success === false) return { ok: false, error: describeError(response) };
+                saved = { site: match === site, ms };
+                return { ok: true };
+            }
+        });
+        if (ok && saved) {
+            toast(`${saved.site ? site : 'This page'} won’t be filtered${forHowLong(saved.ms)}`);
+        }
+        return ok;
+    }
+
     el.siteToggle.addEventListener('change', async function() {
-        const host = normalizeSite(state.currentHost);
+        const host = Rules.normalizeHost(state.currentHost);
         try {
             if (this.checked) {
-                // Filtering back on removes every entry that covers this site (a parent domain
-                // too), so the switch always does what it says. No password: it's stricter.
-                await saveExcluded(state.excludedSites.filter(site => !covers(site, state.currentHost)));
-                toast(`Filtering ${host} again`);
+                // Filtering back on removes every rule that unblocks this page (its website, a
+                // parent domain, a group of pages), so the switch always does what it says.
+                // No password: it's stricter.
+                const covering = Rules.rulesCovering(state.exclusions, state.currentPage);
+                await saveRules(state.exclusions.filter(rule => !covering.includes(rule)));
+                toast(covering.some(rule => Rules.kindOf(rule.match) === 'site')
+                    ? `Filtering ${host} again` : 'Filtering this page again');
             } else {
-                // Stay "on" until the exclusion is really saved (a password prompt may be
-                // cancelled or refused), instead of flipping off and back.
+                // Stay "on" until the unblock is really saved (the prompt may be cancelled or
+                // refused), instead of flipping off and back.
                 this.checked = true;
-                if (await saveExclusionWithPassword([...state.excludedSites, host])) {
-                    toast(`${host} won’t be filtered`);
-                }
+                await unblockCurrent();
             }
         } catch (error) {
-            console.error('Error updating excluded websites:', error);
+            console.error('Error updating unblocked pages:', error);
             toast('Could not save', 'error');
         }
         renderSite();  // puts the switch back to "on" if it was cancelled or refused
     });
 
+    el.excludeDuration.textContent = '';
+    for (const d of Rules.DURATIONS) {
+        const option = document.createElement('option');
+        option.value = String(d.ms);
+        option.textContent = d.short;
+        el.excludeDuration.appendChild(option);
+    }
+    el.excludeDuration.value = '0';
+
     el.excludeInput.addEventListener('input', () => setFormError(el.excludeError, ''));
 
     el.excludeForm.addEventListener('submit', async function(event) {
         event.preventDefault();
-        const site = normalizeSite(el.excludeInput.value);
-        if (!site) {
-            setFormError(el.excludeError, 'Enter a website such as example.com');
+        const match = Rules.fromTyped(el.excludeInput.value);
+        if (!match) {
+            setFormError(el.excludeError, 'Enter a website such as example.com, or a page’s address');
             return;
         }
-        const coveredBy = state.excludedSites.find(existing => covers(existing, site));
+        const ms = Number(el.excludeDuration.value) || 0;
+        const rule = { match, until: untilFor(ms) };
+        const same = state.exclusions.find(r => r.match === match);
+        if (same && !Rules.outlasts(rule.until, same.until)) {
+            setFormError(el.excludeError, same.until
+                ? `Already unblocked (${Rules.describeUntil(same.until)})`
+                : 'Already unblocked');
+            return;
+        }
+        const coveredBy = state.exclusions.find(r => !r.until && r.match !== match &&
+            Rules.kindOf(r.match) === 'site' && Rules.hostCovers(r.match, Rules.hostOf(match)));
         if (coveredBy) {
-            setFormError(el.excludeError, coveredBy === site
-                ? `${site} is already excluded`
-                : `${site} is already covered by ${coveredBy}`);
+            setFormError(el.excludeError, `Already covered by ${coveredBy.match}`);
             return;
         }
         setFormError(el.excludeError, '');
         try {
-            if (await saveExclusionWithPassword([...state.excludedSites, site])) {
+            if (await saveUnblockWithPassword([...state.exclusions.filter(r => r.match !== match), rule])) {
                 el.excludeInput.value = '';
-                toast(`${site} won’t be filtered`);
+                toast(`${Rules.describeMatch(match).title} won’t be filtered${forHowLong(ms)}`);
             }
         } catch (error) {
-            console.error('Error excluding website:', error);
+            console.error('Error unblocking:', error);
             setFormError(el.excludeError, 'Could not save');
         }
     });
@@ -382,6 +502,25 @@
         el.enableToggle.checked = state.enabled;
     }
 
+    // The rule that says most about why this page isn't filtered: always before timed, then the
+    // one that lasts longest.
+    function strongestRule(rules) {
+        return rules.slice().sort((a, b) => (Rules.outlasts(a.until, b.until) ? -1 : Rules.outlasts(b.until, a.until) ? 1 : 0))[0];
+    }
+
+    function describeCovering(rules, host) {
+        const rule = strongestRule(rules);
+        const until = rule.until ? Rules.describeUntil(rule.until) : 'always';
+        const kind = Rules.kindOf(rule.match);
+        if (kind === 'site') {
+            return rule.match === Rules.normalizeHost(host)
+                ? `Website unblocked · ${until}`
+                : `Unblocked via ${rule.match} · ${until}`;
+        }
+        if (kind === 'prefix') return `Unblocked via ${rule.match} · ${until}`;
+        return `Page unblocked · ${until}`;
+    }
+
     function renderSite() {
         const host = state.currentHost;
         el.siteCard.dataset.empty = host ? 'false' : 'true';
@@ -392,59 +531,73 @@
             el.siteState.textContent = 'Open a website to choose whether its pictures are filtered.';
             return;
         }
-        const coveredBy = state.excludedSites.find(site => covers(site, host));
+        const covering = Rules.rulesCovering(state.exclusions, state.currentPage);
+        const filtered = covering.length === 0;
         const first = host.replace(/^www\./, '').charAt(0);
         el.siteLetter.textContent = /[a-z0-9]/i.test(first) ? first : '•';
-        el.siteCard.dataset.filtered = coveredBy ? 'false' : 'true';
-        el.siteToggle.checked = !coveredBy;
+        el.siteCard.dataset.filtered = filtered ? 'true' : 'false';
+        el.siteToggle.checked = filtered;
         el.siteHost.textContent = host;
-        el.siteState.textContent = !coveredBy
-            ? 'Pictures are filtered'
-            : coveredBy === normalizeSite(host)
-                ? 'Not filtered'
-                : `Not filtered · via ${coveredBy}`;
+        setText(el.siteState, filtered ? 'This page is filtered' : describeCovering(covering, host));
     }
 
     function renderExcluded() {
-        const sites = state.excludedSites;
-        el.excludedCount.textContent = sites.length ? String(sites.length) : 'None';
+        const rules = state.exclusions.filter(rule => Rules.isActive(rule));
+        el.excludedCount.textContent = rules.length ? String(rules.length) : 'None';
+
+        // Rebuilt only when something shown changed (the time left is refreshed every 15 s, and
+        // rebuilding would drop keyboard focus from a Remove button).
+        const rows = rules.map(rule => {
+            const { title, kind } = Rules.describeMatch(rule.match);
+            return {
+                rule, title,
+                sub: `${kind} · ${Rules.describeUntil(rule.until)}`,
+                here: !!state.currentPage && Rules.covers(rule.match, state.currentPage)
+            };
+        });
+        const key = JSON.stringify(rows.map(({ title, sub, here }) => [title, sub, here]));
+        if (key === el.excludedList.dataset.key) return;
+        el.excludedList.dataset.key = key;
 
         el.excludedList.textContent = '';
-        for (const site of sites) {
+        for (const { rule, title: titleText, sub: subText, here } of rows) {
             const li = document.createElement('li');
             li.className = 'row';
             const name = document.createElement('span');
             name.className = 'row-text';
             const title = document.createElement('span');
             title.className = 'row-title';
-            title.textContent = site;
-            name.appendChild(title);
+            title.textContent = titleText;
+            const sub = document.createElement('span');
+            sub.className = 'row-sub';
+            sub.textContent = subText;
+            name.append(title, sub);
             li.appendChild(name);
-            if (state.currentHost && covers(site, state.currentHost)) {
+            if (here) {
                 const pill = document.createElement('span');
                 pill.className = 'pill';
-                pill.textContent = 'This site';
+                pill.textContent = Rules.kindOf(rule.match) === 'site' ? 'This site' : 'This page';
                 li.appendChild(pill);
             }
             const remove = document.createElement('button');
             remove.type = 'button';
             remove.className = 'btn btn-quiet';
             remove.textContent = 'Remove';
-            remove.setAttribute('aria-label', 'Remove ' + site + ' and filter it again');
+            remove.setAttribute('aria-label', 'Remove ' + titleText + ' and filter it again');
             remove.addEventListener('click', async () => {
                 try {
-                    await saveExcluded(state.excludedSites.filter(s => s !== site));
-                    toast(`Filtering ${site} again`);
+                    await saveRules(state.exclusions.filter(r => r.match !== rule.match));
+                    toast(`Filtering ${titleText} again`);
                 } catch (error) {
-                    console.error('Error removing website:', error);
+                    console.error('Error removing an unblocked page:', error);
                     toast('Could not save', 'error');
                 }
             });
             li.appendChild(remove);
             el.excludedList.appendChild(li);
         }
-        el.excludedList.hidden = sites.length === 0;
-        el.excludedEmpty.hidden = sites.length > 0;
+        el.excludedList.hidden = rules.length === 0;
+        el.excludedEmpty.hidden = rules.length > 0;
     }
 
     function renderPassword() {
@@ -453,8 +606,8 @@
         el.passwordCard.dataset.set = state.passwordSet ? 'true' : 'false';
         el.passwordTitle.textContent = state.passwordSet ? 'Password' : 'Set a password';
         el.passwordState.textContent = state.passwordSet
-            ? 'Needed to exclude a website'
-            : 'Required before you can exclude a website';
+            ? 'Needed to unblock a website or page'
+            : 'Required before you can unblock anything';
         el.passwordButton.textContent = state.passwordSet ? 'Change' : 'Set password';
     }
 
@@ -524,10 +677,14 @@
         try {
             const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
             const url = tab && tab.url ? new URL(tab.url) : null;
-            state.currentHost = url && /^https?:$/.test(url.protocol) ? url.hostname.toLowerCase() : '';
+            const web = url && /^https?:$/.test(url.protocol);
+            state.currentHost = web ? url.hostname.toLowerCase() : '';
+            state.currentUrl = web ? url.href : '';
         } catch {
             state.currentHost = '';
+            state.currentUrl = '';
         }
+        state.currentPage = state.currentUrl ? Rules.pageOf(state.currentUrl) : null;
     }
 
     async function loadConfig() {
@@ -538,7 +695,7 @@
             state.enabled = state.isIos ? config.isEnabled !== false : true;
             state.passwordRequired = !!config.passwordRequired;
             state.passwordSet = !!config.passwordSet;
-            state.excludedSites = Array.isArray(config.excludedSites) ? config.excludedSites : [];
+            state.exclusions = Rules.normalizeRules(config.exclusions);
             state.configLoaded = true;
         } catch (error) {
             console.error('Error loading config:', error);
@@ -691,6 +848,13 @@
         // Keep the numbers and the status fresh while the popup is open.
         setInterval(() => { if (!document.hidden) loadStats(); }, 5000);
         setInterval(() => { if (!document.hidden) checkEngine(); }, 10000);
+        // Time left on unblocked pages; ended ones drop off.
+        setInterval(() => {
+            if (document.hidden) return;
+            state.exclusions = Rules.normalizeRules(state.exclusions);
+            renderSite();
+            renderExcluded();
+        }, 15000);
     }
 
     if (document.readyState === 'loading') {

@@ -19,8 +19,14 @@
 // Turnstile. So every replaced function is put back, exactly as it was, the moment
 //   - the page adds a Cloudflare challenge script (the "Just a moment..." page, a Turnstile
 //     widget): before that script runs, see watchForChallenges below; or
-//   - content.js says this website is excluded from filtering (event RELEASE_EVENT), so an
-//     excluded site gets a page exactly as the browser made it.
+//   - content.js says this page is unblocked for good (event RELEASE_EVENT: a whole website
+//     unblocked always, or filtering switched off on iOS), so it gets a page exactly as the
+//     browser made it.
+// An unblocked page whose filtering can come back without a reload (the unblock ends, or a web
+// app moves on to a page that isn't unblocked) is PAUSED instead (PAUSE_EVENT / RESUME_EVENT):
+// no stopgap sheet and no fullscreen block while paused, but shadow roots are still made open,
+// so filtering reaches everything again when it resumes, and pushState/replaceState are
+// reported (URL_EVENT) so content.js can resume it the moment the page moves on.
 // background.js doesn't inject this file into the challenge frames themselves
 // (challenges.cloudflare.com and other captcha providers; PAGE_WORLD_EXCLUDE).
 (function () {
@@ -73,21 +79,15 @@ video:not([data-ifs-unfiltered])${S} { opacity: 0 !important; transition: none !
     let pruneAt = 256;
 
     const RELEASE_EVENT = 'ifs-release-page-world';
+    const PAUSE_EVENT = 'ifs-pause-page-world';
+    const RESUME_EVENT = 'ifs-resume-page-world';
+    const URL_EVENT = 'ifs-url-change';
     let challengeWatch = null;
     let released = false;
-    function release() {
-        if (released) return;
-        released = true;
-        for (const { target, name, original } of replaced.reverse()) {
-            try {
-                if (original) Object.defineProperty(target, name, original);
-                else delete target[name];
-            } catch (e) { /* frozen by the page */ }
-        }
-        replaced.length = 0;
-        if (challengeWatch) challengeWatch.disconnect();
-        document.removeEventListener(RELEASE_EVENT, release, true);
-        try { delete window[GUARD]; } catch (e) {}
+    let paused = false;
+
+    // Takes the stopgap sheet and host tag off every root made here (and forgets them).
+    function stripRoots() {
         for (const ref of madeRoots.splice(0)) {
             const root = ref.deref ? ref.deref() : ref;
             if (!root) continue;
@@ -100,10 +100,68 @@ video:not([data-ifs-unfiltered])${S} { opacity: 0 !important; transition: none !
         }
     }
 
+    // While paused: history.pushState/replaceState announce themselves, synchronously, so an
+    // unblocked page that moves on to one that isn't is filtered again before it paints.
+    const historyReplaced = [];
+    function watchHistory() {
+        const H = window.History && History.prototype;
+        if (!H || historyReplaced.length) return;
+        for (const name of ['pushState', 'replaceState']) {
+            const original = Object.getOwnPropertyDescriptor(H, name);
+            if (!original || typeof original.value !== 'function') continue;
+            const native = original.value;
+            historyReplaced.push({ target: H, name, original });
+            Object.defineProperty(H, name, { ...original, value: function (...args) {
+                const result = native.apply(this, args);
+                try { document.dispatchEvent(new Event(URL_EVENT)); } catch (e) {}
+                return result;
+            } });
+        }
+    }
+    function unwatchHistory() {
+        for (const { target, name, original } of historyReplaced.splice(0).reverse()) {
+            try { Object.defineProperty(target, name, original); } catch (e) {}
+        }
+    }
+
+    function pause() {
+        if (released || paused) return;
+        paused = true;
+        stripRoots();
+        watchHistory();
+    }
+    function resume() {
+        if (released || !paused) return;
+        paused = false;
+        unwatchHistory();
+        // Roots made while paused carry no sheet: content-core.js finds them (they are open) and
+        // gives them its own as filtering starts again.
+    }
+
+    function release() {
+        if (released) return;
+        released = true;
+        unwatchHistory();
+        for (const { target, name, original } of replaced.reverse()) {
+            try {
+                if (original) Object.defineProperty(target, name, original);
+                else delete target[name];
+            } catch (e) { /* frozen by the page */ }
+        }
+        replaced.length = 0;
+        if (challengeWatch) challengeWatch.disconnect();
+        document.removeEventListener(RELEASE_EVENT, release, true);
+        document.removeEventListener(PAUSE_EVENT, pause, true);
+        document.removeEventListener(RESUME_EVENT, resume, true);
+        try { delete window[GUARD]; } catch (e) {}
+        stripRoots();
+    }
+
     const nativeAttachShadow = Element.prototype.attachShadow;
     if (nativeAttachShadow) {
         replace(Element.prototype, 'attachShadow', function (init) {
             const root = nativeAttachShadow.call(this, Object.assign({}, init, { mode: 'open' }));
+            if (paused) return root;  // open, nothing else (see pause)
             try {
                 root.adoptedStyleSheets = [...root.adoptedStyleSheets, hideSheet()];
             } catch (e) { /* very old engine */ }
@@ -128,8 +186,9 @@ video:not([data-ifs-unfiltered])${S} { opacity: 0 !important; transition: none !
     const V = window.HTMLVideoElement && HTMLVideoElement.prototype;
     if (V) {
         const refuse = () => Promise.reject(new DOMException('Not allowed', 'NotAllowedError'));
-        // A video that plays unfiltered (content-video.js marked it) behaves like any other.
-        const unfiltered = el => el.hasAttribute('data-ifs-unfiltered');
+        // A video that plays unfiltered (content-video.js marked it), or any video on a paused
+        // (unblocked) page, behaves like any other.
+        const unfiltered = el => paused || el.hasAttribute('data-ifs-unfiltered');
         for (const name of ['webkitEnterFullscreen', 'webkitEnterFullScreen']) {
             const original = V[name];
             if (original) replace(V, name, function (...args) {
@@ -158,9 +217,12 @@ video:not([data-ifs-unfiltered])${S} { opacity: 0 !important; transition: none !
 
     // --- Putting the browser's functions back --------------------------------------------
     // content.js (isolated world) dispatches this on the document once it knows the site is
-    // excluded. A page could dispatch it too; all it would gain is its own native fullscreen
-    // and closed shadow roots — the content scripts still filter everything they can reach.
+    // unblocked for good (pause/resume: unblocked for now). A page could dispatch them too; all it
+    // would gain is its own native fullscreen and closed shadow roots (or its roots' stopgap
+    // sheet dropped) — the content scripts still filter everything they can reach.
     document.addEventListener(RELEASE_EVENT, release, true);
+    document.addEventListener(PAUSE_EVENT, pause, true);
+    document.addEventListener(RESUME_EVENT, resume, true);
 
     // Cloudflare challenge code: the "Just a moment..." page (…/cdn-cgi/challenge-platform/h/…
     // orchestrate script) and Turnstile (challenges.cloudflare.com/turnstile/…). Scripts are seen

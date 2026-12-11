@@ -76,6 +76,9 @@
             for (const name of PRESENTATION_ATTRS) this.original[name] = video.getAttribute(name);
             this.originalRemote = video.disableRemotePlayback;
             this.lockPresentation();
+            // Filtering came back while this video was in native fullscreen or Picture in
+            // Picture (an unblocked page whose unblock ended, or a web app that moved on).
+            this.leavePresentation();
             video.after(this.canvas);
 
             const on = (target, type, fn) => {
@@ -117,6 +120,21 @@
             sizes.observe(video);
             this.render();
             if (!video.paused) this.loop();
+        }
+
+        // Native fullscreen / Picture in Picture show the raw video: back to inline.
+        leavePresentation() {
+            const v = this.video;
+            try {
+                if (v.webkitPresentationMode && v.webkitPresentationMode !== 'inline') v.webkitSetPresentationMode('inline');
+            } catch {}
+            try {
+                if (v.webkitDisplayingFullscreen) v.webkitExitFullscreen();
+            } catch {}
+            try {
+                if (document.pictureInPictureElement === v) document.exitPictureInPicture().catch(() => {});
+                if (document.fullscreenElement === v) document.exitFullscreen().catch(() => {});
+            } catch {}
         }
 
         lockPresentation() {
@@ -167,13 +185,7 @@
             this.lockPresentation();
             this.lastCss = null;
             // Fullscreen / PiP entered while it was unfiltered would still show the raw video.
-            try {
-                if (v.webkitPresentationMode && v.webkitPresentationMode !== 'inline') v.webkitSetPresentationMode('inline');
-            } catch {}
-            try {
-                if (document.pictureInPictureElement === v) document.exitPictureInPicture().catch(() => {});
-                if (document.fullscreenElement === v) document.exitFullscreen().catch(() => {});
-            } catch {}
+            this.leavePresentation();
             IFS.log('Video can be filtered again: filtering resumed');
         }
 

@@ -156,13 +156,15 @@
         }
     }
 
-    // --- Excluded websites ---------------------------------------------------------
-    // The popup's list of sites not to filter. What counts is the site in the address bar
-    // (the top-level page), so frames on an excluded site are left alone too, while an
-    // excluded site embedded in another page is still filtered. If a frame can't tell
-    // which page it's in, it filters (fail closed).
+    // --- Unblocked websites and pages ------------------------------------------------
+    // The popup's rules (exclusions.js): websites and pages not to filter, each for a while or
+    // always. What counts is the page in the address bar (the top-level page), so frames on an
+    // unblocked page are left alone too, while an unblocked page embedded in another one is
+    // still filtered. A frame that can't tell which page it's in filters (fail closed).
+    const Rules = globalThis.IFSRules;
     let globalEnabled = true;
-    let excludedSites = [];
+    let exclusions = [];
+    const isTop = (() => { try { return window.top === window; } catch { return false; } })();
 
     function topLevelHostname() {
         try {
@@ -179,21 +181,128 @@
         }
     }
 
-    function isExcludedSite(sites) {
-        const host = topLevelHostname().toLowerCase().replace(/\.$/, '');
-        if (!host) return false;
-        return sites.some(site => host === site || host.endsWith('.' + site));
+    // A frame inside another site's page knows only that page's host (ancestorOrigins). When a
+    // page rule for that host could apply, it asks the background for the tab's address, once,
+    // and the top page tells it when the address changes (topUrlChanged below).
+    let reportedTopUrl = null;
+    let topUrlAsked = false;
+    function topLevelUrl() {
+        if (isTop) return location.href;
+        try { return window.top.location.href; } catch { /* another site's page */ }
+        return reportedTopUrl;
+    }
+    function askTopUrl() {
+        topUrlAsked = true;
+        const answer = api
+            ? api.runtime.sendMessage({ action: 'getTopUrl' })
+                .then(r => { if (r && r.url) reportedTopUrl = r.url; }, () => {})
+            : Promise.resolve();
+        // No answer in 3 s: decide without it (filtered).
+        return Promise.race([answer, new Promise(resolve => setTimeout(resolve, 3000))]);
     }
 
+    // What decides this page: the active rules that unblock it, and needsUrl when a page rule
+    // for this website might, but this frame doesn't know the page's address.
+    function decide(now) {
+        const host = Rules ? Rules.normalizeHost(topLevelHostname()) : '';
+        if (!host) return { host: '', rules: [], needsUrl: false };
+        const url = topLevelUrl();
+        const page = url ? Rules.pageOf(url) : null;
+        const target = page && page.host === host ? page : { host, path: null, params: null };
+        const rules = Rules.rulesCovering(exclusions, target, now);
+        const needsUrl = !rules.length && target.path === null && Rules.hostHasPageRules(exclusions, host, now);
+        return { host, rules, needsUrl };
+    }
+
+    let pageWorldPaused = false;
     function applyEnabled() {
-        const excluded = globalEnabled && isExcludedSite(excludedSites);
-        if (excluded && (config.isEnabled || !decided)) log('This website is excluded from filtering: the extension stays out of it');
+        const now = Date.now();
+        const verdict = globalEnabled ? decide(now) : { host: '', rules: [], needsUrl: false };
+        if (verdict.needsUrl && !topUrlAsked) {
+            const asked = askTopUrl().then(applyEnabled);
+            // Not decided yet: pictures stay hidden and unread until the answer, as they do
+            // while the settings are read. Already decided: filtered meanwhile (fail closed).
+            if (!decided) return asked;
+        }
+        const excluded = verdict.rules.length > 0;
+        if (excluded && (config.isEnabled || !decided)) {
+            log('This page is unblocked: the extension stays out of it',
+                verdict.rules.map(r => r.match + (r.until ? ' until ' + new Date(r.until).toLocaleTimeString() : '')));
+        }
         const on = globalEnabled && !excluded;
         setEnabled(on);
-        // Not filtered: page-world.js puts the browser's own functions back (shadow roots,
-        // video fullscreen), so the page is exactly as Safari made it — nothing for a site's
-        // bot check to trip over. For the rest of this page; a reload starts protected again.
-        if (!on) document.dispatchEvent(new Event('ifs-release-page-world'));
+        // Not filtered: page-world.js gives the page the browser's own functions back (shadow
+        // roots, video fullscreen), so the page is as Safari made it — nothing for a site's bot
+        // check to trip over. Released for good when nothing can bring filtering back in this
+        // page (switched off on iOS, a whole website unblocked always); paused when it can come
+        // back without a reload — the unblock ends, or a web app moves on to a page that isn't
+        // unblocked. Paused, it still forces shadow roots open and only lifts the fullscreen
+        // block, so filtering resumes with nothing out of its reach.
+        if (!on) {
+            const forGood = !globalEnabled || verdict.rules.some(r => !r.until && Rules.kindOf(r.match) === 'site');
+            if (forGood) {
+                document.dispatchEvent(new Event('ifs-release-page-world'));
+            } else if (!pageWorldPaused) {
+                pageWorldPaused = true;
+                document.dispatchEvent(new Event('ifs-pause-page-world'));
+            }
+        } else if (pageWorldPaused) {
+            pageWorldPaused = false;
+            document.dispatchEvent(new Event('ifs-resume-page-world'));
+        }
+        scheduleExpiry(verdict.rules, now);
+        watchAddress(verdict.host);
+    }
+
+    // An unblock that ends puts filtering back on this page by itself: checked at the end, and
+    // at least every 15 s meanwhile and whenever the page is shown again (timers stall while the
+    // Mac sleeps; the clock doesn't).
+    let expiryTimer = null;
+    function scheduleExpiry(rules, now) {
+        clearTimeout(expiryTimer);
+        expiryTimer = null;
+        if (!rules.length || rules.some(r => !r.until)) return;
+        const ends = Math.max(...rules.map(r => r.until));
+        expiryTimer = setTimeout(() => {
+            expiryTimer = null;
+            applyEnabled();
+        }, Math.max(0, Math.min(ends - now + 25, 15000)));
+    }
+    const recheckExpiry = () => { if (expiryTimer) applyEnabled(); };
+    document.addEventListener('visibilitychange', recheckExpiry);
+    window.addEventListener('pageshow', recheckExpiry);
+    window.addEventListener('focus', recheckExpiry);
+
+    // A web app (YouTube, X…) changes the address without loading a new page, and a page rule
+    // may cover one address but not the next. Watched in the top page only while its website has
+    // page rules: page-world.js reports history.pushState/replaceState the moment they happen
+    // while it is paused (an unblocked page moving on is when filtering must come back at once),
+    // plus back/forward, plus a check twice a second for anything else. Frames are told through
+    // the background (only when there are frames).
+    let addressWatch = null;
+    let lastAddress = '';
+    function watchAddress(host) {
+        const want = isTop && globalEnabled && !!host && Rules.hostHasPageRules(exclusions, host);
+        if (want && !addressWatch) {
+            lastAddress = location.href.split('#')[0];
+            addressWatch = setInterval(checkAddress, 500);
+            window.addEventListener('popstate', checkAddress);
+            document.addEventListener('ifs-url-change', checkAddress);
+        } else if (!want && addressWatch) {
+            clearInterval(addressWatch);
+            addressWatch = null;
+            window.removeEventListener('popstate', checkAddress);
+            document.removeEventListener('ifs-url-change', checkAddress);
+        }
+    }
+    function checkAddress() {
+        const address = location.href.split('#')[0];  // the #fragment never matters
+        if (address === lastAddress) return;
+        lastAddress = address;
+        applyEnabled();
+        if (api && window.length > 0) {
+            api.runtime.sendMessage({ action: 'topUrlChanged', url: location.href }).catch(() => {});
+        }
     }
 
     // Function to check if an image should be processed
@@ -784,8 +893,15 @@
             // Respond to enable/disable toggle from the popup (iOS only; the background
             // always reports `true` on the Mac)
             if (request.isEnabled !== undefined) globalEnabled = request.isEnabled !== false;
-            if (Array.isArray(request.excludedSites)) excludedSites = request.excludedSites;
-            if (request.isEnabled !== undefined || Array.isArray(request.excludedSites)) applyEnabled();
+            if (Array.isArray(request.exclusions)) exclusions = readRules(request.exclusions);
+            if (request.isEnabled !== undefined || Array.isArray(request.exclusions)) applyEnabled();
+        }
+
+        if (request.action === 'topUrlChanged' && !isTop && typeof request.url === 'string') {
+            // The page this frame is in moved to another address (see checkAddress).
+            reportedTopUrl = request.url;
+            topUrlAsked = true;
+            if (decided) applyEnabled();
         }
 
         if (request.action === 'filterReady') {
@@ -797,17 +913,23 @@
         }
     });
 
-    // Load the persisted enabled state and the excluded websites. Nothing is checked until this
-    // has answered (see config.isEnabled): on an excluded website everything is revealed as soon
-    // as it does, and no picture has been read or sent. If it fails, the page is filtered (fail
-    // closed). Without the extension API (a Safari bug, see content-core.js) it is filtered too:
-    // every check then fails and the pictures stay hidden, as before.
-    if (api) api.storage.local.get(['isEnabled', 'excludedSites', 'platform']).then(result => {
+    // Stored rules, cleaned (ended ones dropped). Lists from before 1.13 (`excludedSites`, plain
+    // website names) count as websites unblocked always, until the background converts them.
+    function readRules(list) {
+        return Rules ? Rules.normalizeRules(list) : [];
+    }
+
+    // Load the persisted enabled state and the unblocked websites and pages. Nothing is checked
+    // until this has answered (see config.isEnabled): on an unblocked page everything is revealed
+    // as soon as it does, and no picture has been read or sent. If it fails, the page is filtered
+    // (fail closed). Without the extension API (a Safari bug, see content-core.js) it is filtered
+    // too: every check then fails and the pictures stay hidden, as before.
+    if (api) api.storage.local.get(['isEnabled', 'exclusions', 'excludedSites', 'platform']).then(result => {
         // Only the iPhone/iPad extension has an off switch. On the Mac a stored "off" (left
         // over from before it was removed) must not count — and an unknown platform fails
         // closed the same way (background.js writes `platform` each time it loads).
         globalEnabled = result.platform === 'ios' ? result.isEnabled !== false : true;
-        excludedSites = Array.isArray(result.excludedSites) ? result.excludedSites : [];
+        exclusions = readRules(Array.isArray(result.exclusions) ? result.exclusions : result.excludedSites);
         applyEnabled();
     }).catch(err => {
         log('Failed to load initial config, filtering this page:', err);
