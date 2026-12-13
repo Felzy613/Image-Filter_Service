@@ -499,6 +499,38 @@
             if (due.length) process(due);
         },
 
+        // Picture rules changed (content-core.js, right-click → Unblock Picture…): re-read every
+        // element showing one of these addresses. Blocked again (the rule ended or was removed):
+        // covered at once, nothing shown, until checked again. Unblocked: the greyed version
+        // stays until the original is pinned in its place.
+        imageRulesChanged(changed) {
+            if (!IFS.enabled) return;
+            const blockedNow = url => changed(url) && !IFS.isUnblockedUrl(url);
+            const els = [];
+            for (const el of IFS.queryAll(`[${PINNED}], [data-ifs-pid]`)) {
+                const rec = records.get(el);
+                if (!rec) continue;
+                let hit = false;
+                for (const prop of Object.keys(rec.pins)) {
+                    const pin = rec.pins[prop];
+                    const urls = urlsIn(pin.source);
+                    if (!urls.some(changed)) continue;
+                    hit = true;
+                    if (urls.some(blockedNow)) pinValue(el, prop, 'none', null);
+                    else pin.source = null;  // not "already approved": handleProp checks it again
+                }
+                for (const ps of PSEUDOS) {
+                    const urls = urlsIn(rec.pseudo[ps]);
+                    if (!urls.some(changed)) continue;
+                    hit = true;
+                    if (urls.some(blockedNow)) IFS.setPseudoRule(el, ps, 'visibility: hidden !important;');
+                    delete rec.pseudo[ps];
+                }
+                if (hit) els.push(el);
+            }
+            if (els.length) processBatch(els);
+        },
+
         // The filter works again (content-core.js): retry everything that failed, now.
         retryNow() {
             for (const [el, r] of retry) retry.set(el, { at: 0, delay: r.delay });
@@ -522,6 +554,25 @@
             records = new WeakMap();
             retry.clear();
         }
+    });
+
+    // What an element's CSS picture is, for right-click → Unblock Picture… (content.js):
+    // the pictures its pinned value replaced with a greyed version, or its pictures if none was.
+    if (IFS.pictureDescribers) IFS.pictureDescribers.push(el => {
+        const rec = records.get(el);
+        if (!rec) return null;
+        for (const prop of PROPS) {
+            const pin = rec.pins[prop];
+            if (!pin || !pin.source) continue;
+            const wanted = urlsIn(pin.source);
+            if (!wanted.length) continue;
+            const shown = urlsIn(pin.value);
+            const greyed = wanted.filter(url => !shown.includes(url));
+            return greyed.length
+                ? { filtered: true, urls: greyed }
+                : { filtered: false, unblocked: wanted.some(url => IFS.isUnblockedUrl(url)), urls: wanted };
+        }
+        return null;
     });
 
     // Stylesheets that finish loading, and viewport changes (media queries), can change what

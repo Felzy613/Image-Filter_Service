@@ -51,7 +51,8 @@
         "storage",
         "activeTab",
         "scripting",
-        "nativeMessaging"
+        "nativeMessaging",
+        "contextMenus"
     ],
     "host_permissions": [
         "<all_urls>"

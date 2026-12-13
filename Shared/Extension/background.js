@@ -433,6 +433,35 @@
             sendResponse(stats);
             return false;
         }
+
+        // The popup (opened by Unblock Picture…, or by the person meanwhile) or the prompt window
+        // takes the waiting right-click request: once, and only for the tab it came from (or
+        // by its id, for the window opened for it).
+        if (request.action === 'takePictureRequest') {
+            const pending = pictureRequest;
+            const fresh = pending && !pending.claimed && Date.now() - pending.at < PICTURE_REQUEST_MS;
+            const mine = fresh && (request.id ? request.id === pending.id : request.tabId === pending.tabId);
+            if (!mine) {
+                sendResponse(null);
+                return false;
+            }
+            pending.claimed = true;
+            pending.details.then(details => sendResponse({
+                id: pending.id, from: pending.from, inWindow: !!request.id, ...details
+            }));
+            return true;
+        }
+
+        // The prompt is finished (saved or cancelled): close the window opened for it and go
+        // back to the page.
+        if (request.action === 'pictureRequestDone') {
+            const pending = pictureRequest;
+            if (pending && pending.id === request.id) {
+                pictureRequest = null;
+                closePictureWindow(pending);
+            }
+            return false;
+        }
         
         if (request.action === 'updateConfig') {
             // Wait for the initial load so it can't overwrite what we set here afterwards.
@@ -555,6 +584,136 @@
         }
     });
     
+    // --- Right-click → "Unblock Picture…" (Mac) -------------------------------------------
+    // Safari on iPhone/iPad has no extension menu items, so this is Mac only. The item is in
+    // every right-click menu on a web page, not only on <img>s: a picture under a transparent
+    // overlay (Instagram) or drawn as a CSS background gives no "image" menu. content.js then
+    // says which picture was under the pointer (the frame that was right-clicked answers).
+    // How long, and the password, are asked in an extension page — never in the web page, whose
+    // own scripts could read a password as it is typed: the toolbar popup if Safari lets us open
+    // it from here, else popup.html in a small window of its own (it takes the request either way:
+    // takePictureRequest). Saving is the popup's normal updateConfig, password-checked above.
+    const menus = browser.contextMenus || browser.menus;
+    const PICTURE_MENU_ID = 'ifs-unblock-picture';
+    const PICTURE_REQUEST_MS = 2 * 60000;  // not taken up by then: dropped
+    const POPUP_WAIT_MS = 1500;            // the toolbar popup didn't take it by then: a window
+    let pictureRequest = null;
+
+    function setUpPictureMenu() {
+        if (!menus || typeof menus.create !== 'function') return;
+        configReady.then(async () => {
+            if (config.platform === 'ios') return;
+            try { await menus.removeAll(); } catch (error) { /* none yet */ }
+            try {
+                menus.create({
+                    id: PICTURE_MENU_ID,
+                    title: 'Unblock Picture…',
+                    contexts: ['image', 'link', 'page', 'frame']
+                }, () => void browser.runtime.lastError);
+            } catch (error) {
+                log('Could not add the Unblock Picture menu item:', error && error.message);
+            }
+        });
+    }
+    setUpPictureMenu();
+
+    function hostOfUrl(url) {
+        try {
+            const parsed = new URL(url);
+            return /^https?:$/.test(parsed.protocol) ? Rules.normalizeHost(parsed.hostname) : '';
+        } catch {
+            return '';
+        }
+    }
+
+    // Ask the right-clicked frame which picture it was. Only what the prompt needs comes back.
+    async function describeContextPicture(info, tab) {
+        const message = { action: 'describeContextPicture', srcUrl: info.srcUrl || '' };
+        let answer = null;
+        if (typeof info.frameId === 'number') {
+            try { answer = await browser.tabs.sendMessage(tab.id, message, { frameId: info.frameId }); } catch { /* below */ }
+        }
+        if (!answer) {
+            try { answer = await browser.tabs.sendMessage(tab.id, message); } catch { /* none answered */ }
+        }
+        if (!answer || typeof answer !== 'object') return { found: false, noAnswer: true };
+        return {
+            found: !!answer.found,
+            filtered: !!answer.filtered,
+            unblocked: !!answer.unblocked,
+            notFiltered: !!answer.notFiltered,
+            noAddress: !!answer.noAddress,
+            urls: (Array.isArray(answer.urls) ? answer.urls : [])
+                .filter(url => typeof url === 'string' && /^https?:/i.test(url) && url.length <= 4096)
+                .slice(0, 25)
+        };
+    }
+
+    if (menus && menus.onClicked) menus.onClicked.addListener((info, tab) => {
+        if (info.menuItemId !== PICTURE_MENU_ID || !tab || tab.id === undefined) return;
+        const request = {
+            id: Date.now().toString(36) + Math.random().toString(36).slice(2),
+            tabId: tab.id,
+            windowId: tab.windowId,
+            from: hostOfUrl(tab.url),
+            at: Date.now(),
+            claimed: false,
+            windowAsked: false,
+            promptWindowId: null,
+            promptTabId: null
+        };
+        request.details = describeContextPicture(info, tab);
+        pictureRequest = request;
+        const openWindow = () => {
+            if (pictureRequest === request && !request.claimed) openPictureWindow(request);
+        };
+        // The toolbar popup, where this Safari can open it from a menu click. Asked straight
+        // away, while the click still counts as the person's.
+        let popupAsked = false;
+        try {
+            if (browser.action && typeof browser.action.openPopup === 'function') {
+                const asked = browser.action.openPopup();
+                popupAsked = true;
+                if (asked && typeof asked.catch === 'function') asked.catch(openWindow);
+            }
+        } catch {
+            popupAsked = false;
+        }
+        setTimeout(openWindow, popupAsked ? POPUP_WAIT_MS : 0);
+    });
+
+    async function openPictureWindow(request) {
+        if (request.windowAsked) return;
+        request.windowAsked = true;
+        const url = browser.runtime.getURL('popup.html') + '?picture=' + encodeURIComponent(request.id);
+        const size = { width: 380, height: 500 };
+        for (const options of [{ url, type: 'popup', focused: true, ...size }, { url, focused: true, ...size }]) {
+            try {
+                const win = await browser.windows.create(options);
+                request.promptWindowId = win && win.id !== undefined ? win.id : null;
+                return;
+            } catch (error) {
+                log('Could not open the picture prompt window:', error && error.message);
+            }
+        }
+        try {
+            const tab = await browser.tabs.create({ url, active: true, windowId: request.windowId });
+            request.promptTabId = tab && tab.id !== undefined ? tab.id : null;
+        } catch (error) {
+            log('Could not open the picture prompt:', error && error.message);
+        }
+    }
+
+    async function closePictureWindow(request) {
+        try {
+            if (request.promptWindowId !== null) await browser.windows.remove(request.promptWindowId);
+            else if (request.promptTabId !== null) await browser.tabs.remove(request.promptTabId);
+            else return;  // the toolbar popup: it stays until the person clicks away
+        } catch { /* already closed */ }
+        try { await browser.windows.update(request.windowId, { focused: true }); } catch { /* gone */ }
+        try { await browser.tabs.update(request.tabId, { active: true }); } catch { /* gone */ }
+    }
+
     // Initialize
     configReady.then(() => {
         log('Background script initialized; filtering', config.isEnabled ? 'on' : 'off', 'on', config.platform);

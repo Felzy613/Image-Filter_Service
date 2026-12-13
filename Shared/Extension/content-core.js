@@ -403,6 +403,64 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
         if (first) settle(on);
     };
 
+    // --- Unblocked pictures (right-click → Unblock Picture…) ----------------------------
+    // Picture rules from exclusions.js ('image:<address>'): such a picture is shown as it is,
+    // never read or sent, on any page that is filtered. content.js hands over the rule list
+    // (IFS.setImageRules) whenever it changes; every module is told which addresses changed
+    // (imageRulesChanged), so a picture appears the moment it's unblocked and is filtered
+    // again the moment its rule ends or is removed.
+    const Rules = globalThis.IFSRules;
+    let unblockedKeys = new Set();
+    let imageRules = [];
+    const keyOf = url => (Rules ? Rules.imageKey(url) : '');
+    IFS.isUnblockedUrl = url => unblockedKeys.size > 0 && !!url && unblockedKeys.has(keyOf(url));
+
+    let imageRuleTimer = null;
+    IFS.setImageRules = function (rules) {
+        imageRules = Array.isArray(rules) ? rules : [];
+        const now = Date.now();
+        const next = Rules ? Rules.unblockedImages(imageRules, now) : new Set();
+        const before = unblockedKeys;
+        unblockedKeys = next;
+        // The rules end by themselves: look again when the next one does, and at least every
+        // 15 s meanwhile (timers stall while the Mac sleeps; the clock doesn't).
+        clearTimeout(imageRuleTimer);
+        imageRuleTimer = null;
+        const end = Rules ? Rules.nextImageEnd(imageRules, now) : 0;
+        if (end) {
+            imageRuleTimer = setTimeout(() => IFS.setImageRules(imageRules),
+                                        Math.max(0, Math.min(end - now + 25, 15000)));
+        }
+        const keys = new Set();
+        for (const key of before) if (!next.has(key)) keys.add(key);
+        for (const key of next) if (!before.has(key)) keys.add(key);
+        if (!keys.size) return;
+        const changed = url => !!url && keys.has(keyOf(url));
+        // Checks made before the change are no longer the answer for these addresses.
+        for (const key of [...pictureCache.map.keys()]) {
+            if (changed(key.slice(0, key.lastIndexOf('|')))) pictureCache.delete(key);
+        }
+        if (!IFS.settled || !IFS.checking) return;  // nothing shown or checked here yet
+        if (IFS.img && IFS.img.imageRulesChanged) IFS.img.imageRulesChanged(changed);
+        for (const m of modules) if (m.imageRulesChanged) m.imageRulesChanged(changed);
+    };
+    const recheckImageRules = () => { if (imageRuleTimer) IFS.setImageRules(imageRules); };
+    document.addEventListener('visibilitychange', recheckImageRules);
+    window.addEventListener('pageshow', recheckImageRules);
+    window.addEventListener('focus', recheckImageRules);
+
+    // Which picture the person right-clicked (content.js asks for "Unblock Picture…"). Each
+    // module can say what a given element shows: { filtered, urls } (urls: the picture's
+    // addresses, filtered: whether it is shown greyed) or null if it shows nothing of ours.
+    IFS.pictureDescribers = [];
+    IFS.describePicture = function (el) {
+        for (const describe of IFS.pictureDescribers) {
+            const found = describe(el);
+            if (found && found.urls && found.urls.length) return found;
+        }
+        return null;
+    };
+
     // --- Check rounds (see content.js): a newer check makes older results stale -------
     const rounds = new WeakMap();
     IFS.newRound = function (el, key = '') {
@@ -664,6 +722,8 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
     // Values are promises of check results ({ dataUrl } holds a blob: URL when we encoded it).
     const pictureCache = IFS.boundedCache(200, pending => pending.then(r => r && r.dataUrl));
     IFS.checkUrl = function (url, maxOut = OUTPUT_MAX) {
+        // Unblocked: shown as it is, nothing read or sent (and not cached: the rule can end).
+        if (IFS.isUnblockedUrl(url)) return Promise.resolve({ clean: true, unblocked: true });
         maxOut = Math.min(OUTPUT_MAX, Math.max(MIN_OUT, Math.round(maxOut)));
         const key = url + '|' + (maxOut > 640 ? 'L' : 'S');
         let pending = pictureCache.get(key);
@@ -678,6 +738,9 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
 
     async function checkUrlNow(url, maxOut) {
         if (!(await IFS.mayCheck())) return { failed: true };  // not filtered here: never read or sent
+        // Asked before the settings were read (CSS pictures are probed from the start): the
+        // picture rules are known now, and an unblocked picture is never read or sent.
+        if (IFS.isUnblockedUrl(url)) return { clean: true, unblocked: true };
         let image = null, imageData = null;
         try {
             image = await IFS.loadImage(url);

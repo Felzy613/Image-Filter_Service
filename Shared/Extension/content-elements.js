@@ -385,8 +385,39 @@
         }
     }
 
+    // What a visible <svg><image>, <input type=image> or <object>/<embed> picture is, for
+    // right-click → Unblock Picture… (content.js): its own address, and whether it shows a
+    // greyed version in its place.
+    if (IFS.pictureDescribers) IFS.pictureDescribers.push(el => {
+        const kind = kindOf(el);
+        if (!kind || el.getAttribute(STATE) !== 'true') return null;
+        const current = abs(rawUrl(el, kind) || '');
+        const original = el.hasAttribute(ORIGINAL) ? abs(el.getAttribute(ORIGINAL)) : current;
+        if (!original) return null;
+        return { filtered: original !== current, unblocked: IFS.isUnblockedUrl(original), urls: [original] };
+    });
+
     IFS.addModule({
         scanRoot: scanTree,
+
+        // Picture rules changed (content-core.js): unblocked -> the original address goes back
+        // and is shown as it is; blocked again -> hidden and checked like any picture.
+        imageRulesChanged(changed) {
+            if (!IFS.checking) return;
+            for (const el of IFS.queryAll(SINGLE_SELECTOR)) {
+                const kind = kindOf(el);
+                if (!kind) continue;
+                const original = el.getAttribute(ORIGINAL);
+                const current = abs(rawUrl(el, kind) || '');
+                if (original && abs(original) !== current && changed(abs(original)) &&
+                    IFS.isUnblockedUrl(abs(original))) {
+                    setUrl(el, kind, original);
+                    recheckSingle(el);
+                } else if (current && changed(current)) {
+                    recheckSingle(el);
+                }
+            }
+        },
 
         onMutations(added, attrs) {
             if (!IFS.checking) return;

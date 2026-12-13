@@ -1,7 +1,9 @@
 // Image Filter Service - Popup Script
-// Three screens (main, unblocked websites and pages, activity), one `state` object, one render
-// function per area. The background page owns the real settings; this only shows and changes
-// them. What a rule means is in exclusions.js (IFSRules), shared with the background and pages.
+// Three screens (main, unblocked websites, pages and pictures, activity), one `state` object,
+// one render function per area. The background page owns the real settings; this only shows and
+// changes them. What a rule means is in exclusions.js (IFSRules), shared with the background and
+// pages. Also the prompt for right-click → Unblock Picture… (unblockPicture): in the toolbar
+// popup, or in popup.html?picture=<id> opened in a window of its own (body.picture-window).
 
 (function() {
     'use strict';
@@ -21,7 +23,8 @@
         engineOk: null,          // null until the first check answers
         passwordRequired: false, // true on the Mac
         passwordSet: false,
-        exclusions: [],          // [{ match, until }]: unblocked websites and pages (active ones)
+        exclusions: [],          // [{ match, until }]: unblocked websites, pages, pictures (active ones)
+        currentTabId: null,      // the active tab's id
         currentHost: '',         // hostname of the active tab ('' for non-web pages)
         currentUrl: '',          // its address
         currentPage: null,       // Rules.pageOf(currentUrl)
@@ -129,12 +132,13 @@
         }
     }
 
-    function openDialog({ title, text, fields = [], confirmLabel, danger, submit }) {
+    function openDialog({ title, text, fields = [], confirmLabel, danger, noCancel, submit }) {
         return new Promise(resolve => {
             const returnFocusTo = document.activeElement;
             el.dialogTitle.textContent = title;
             el.dialogText.textContent = text || '';
             el.dialogText.hidden = !text;
+            el.dialogCancel.hidden = !!noCancel;  // a message with only OK
             el.dialogOk.textContent = confirmLabel || 'OK';
             el.dialogOk.className = 'btn ' + (danger ? 'btn-danger' : 'btn-primary');
             setFormError(el.dialogError, '');
@@ -261,7 +265,7 @@
         let saved = null;
         const ok = await openDialog({
             title: changing ? 'Change password' : 'Set a password',
-            text: intro || (changing ? '' : 'You’ll need this password to unblock a website or page.'),
+            text: intro || (changing ? '' : 'You’ll need this password to unblock a website, page or picture.'),
             fields: [
                 ...(changing ? [{ key: 'current', label: 'Current password' }] : []),
                 { key: 'password', label: 'New password', hint: 'At least 6 characters', isNew: true },
@@ -313,8 +317,7 @@
             return true;
         }
         if (!state.passwordSet) {
-            const password = await openPasswordDialog(
-                'Set a password first. You’ll need it whenever you unblock a website or page.');
+            const password = await openPasswordDialog(FIRST_PASSWORD);
             if (password === null) return false;
             const response = await saveRules(list, password);
             if (response.success === false) {
@@ -337,6 +340,8 @@
         });
     }
 
+    const FIRST_PASSWORD = 'Set a password first. You’ll need it whenever you unblock a website, page or picture.';
+
     // " for 1 hour", or '' for always.
     function forHowLong(ms) {
         const choice = Rules.DURATIONS.find(d => d.ms === ms);
@@ -355,8 +360,7 @@
         if (!site) return false;
         let password;  // undefined: asked in the prompt (or not needed)
         if (state.passwordRequired && !state.passwordSet) {
-            password = await openPasswordDialog(
-                'Set a password first. You’ll need it whenever you unblock a website or page.');
+            password = await openPasswordDialog(FIRST_PASSWORD);
             if (password === null) return false;
         }
         const scopes = [
@@ -395,6 +399,79 @@
             toast(`${saved.site ? site : 'This page'} won’t be filtered${forHowLong(saved.ms)}`);
         }
         return ok;
+    }
+
+    // Right-click → Unblock Picture… (background.js): how long, plus the password on the Mac.
+    // `details` is what the right-clicked page said: { found, filtered, unblocked, urls, from… }.
+    // The picture is unblocked by its address (and the other sizes the page offered), wherever it
+    // appears. Like the page prompt it starts on 1 hour. Resolves true if a rule was saved.
+    async function unblockPicture(details) {
+        const tell = text => openDialog({
+            title: 'Unblock picture', text, confirmLabel: 'OK', noCancel: true,
+            submit: async () => ({ ok: true })
+        }).then(() => false);
+        if (!details.found) {
+            return tell(details.notFiltered ? 'Pictures on this page aren’t filtered.'
+                : details.noAnswer ? 'This page didn’t answer. Reload it and try again.'
+                : 'There’s no greyed picture there. Right-click the picture itself.');
+        }
+        const sample = Rules.imageRuleFor(details.urls, 0, details.from);
+        if (!sample) {
+            return tell('This picture is built into the page and has no address of its own, so it can’t be unblocked by itself.');
+        }
+        const existing = state.exclusions.find(rule => rule.match === sample.match);
+        if (!details.filtered) {
+            if (details.unblocked || existing) {
+                return tell(existing && existing.until
+                    ? `This picture is already unblocked (${Rules.describeUntil(existing.until)}).`
+                    : 'This picture is already unblocked.');
+            }
+            return tell('This picture isn’t greyed, so there’s nothing to unblock.');
+        }
+        let password;  // undefined: asked in the prompt (or not needed)
+        if (state.passwordRequired && !state.passwordSet) {
+            password = await openPasswordDialog(FIRST_PASSWORD);
+            if (password === null) return false;
+        }
+        const name = Rules.describeRule(sample).title;
+        const host = Rules.hostOf(sample.match);
+        let savedMs = null;
+        const ok = await openDialog({
+            title: 'Unblock picture',
+            text: name === host
+                ? `This picture from ${host} will be shown as it is, on any page.`
+                : `“${name}” from ${host} will be shown as it is, on any page.`,
+            fields: [
+                { key: 'duration', label: 'For how long',
+                  options: Rules.DURATIONS.map(d => ({ value: String(d.ms), label: d.short })),
+                  value: String(60 * 60000) },
+                ...(state.passwordRequired && password === undefined ? [{ key: 'password', label: 'Password' }] : [])
+            ],
+            confirmLabel: 'Unblock',
+            submit: async values => {
+                const ms = Number(values.duration) || 0;
+                const rule = Rules.imageRuleFor(details.urls, untilFor(ms), details.from);
+                const list = [...state.exclusions.filter(r => r.match !== rule.match), rule];
+                const response = await saveRules(list, password === undefined ? values.password : password);
+                if (response.success === false) return { ok: false, error: describeError(response) };
+                savedMs = ms;
+                return { ok: true };
+            }
+        });
+        if (ok && savedMs !== null) toast(`The picture won’t be filtered${forHowLong(savedMs)}`);
+        return ok && savedMs !== null;
+    }
+
+    // A right-click request waiting for this popup (opened by Unblock Picture…, or by the person
+    // within two minutes of it): only for the tab it came from.
+    async function takePictureRequest(id) {
+        try {
+            return await browser.runtime.sendMessage(
+                id ? { action: 'takePictureRequest', id } : { action: 'takePictureRequest', tabId: state.currentTabId });
+        } catch (error) {
+            console.error('Error reading the picture request:', error);
+            return null;
+        }
     }
 
     el.siteToggle.addEventListener('change', async function() {
@@ -548,7 +625,7 @@
         // Rebuilt only when something shown changed (the time left is refreshed every 15 s, and
         // rebuilding would drop keyboard focus from a Remove button).
         const rows = rules.map(rule => {
-            const { title, kind } = Rules.describeMatch(rule.match);
+            const { title, kind } = Rules.describeRule(rule);
             return {
                 rule, title,
                 sub: `${kind} · ${Rules.describeUntil(rule.until)}`,
@@ -601,12 +678,13 @@
     }
 
     function renderPassword() {
+        el.pictureHint.hidden = state.isIos || !state.configLoaded;  // no right-click menu on iPhone/iPad
         el.passwordCard.hidden = !state.passwordRequired;
         if (!state.passwordRequired) return;
         el.passwordCard.dataset.set = state.passwordSet ? 'true' : 'false';
         el.passwordTitle.textContent = state.passwordSet ? 'Password' : 'Set a password';
         el.passwordState.textContent = state.passwordSet
-            ? 'Needed to unblock a website or page'
+            ? 'Needed to unblock a website, page or picture'
             : 'Required before you can unblock anything';
         el.passwordButton.textContent = state.passwordSet ? 'Change' : 'Set password';
     }
@@ -676,6 +754,7 @@
     async function loadCurrentSite() {
         try {
             const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+            state.currentTabId = tab && tab.id !== undefined ? tab.id : null;
             const url = tab && tab.url ? new URL(tab.url) : null;
             const web = url && /^https?:$/.test(url.protocol);
             state.currentHost = web ? url.hostname.toLowerCase() : '';
@@ -836,12 +915,53 @@
         document.body.classList.remove('loading');
     }
 
+    // popup.html?picture=<id>: the Unblock Picture prompt in a window of its own (Safari didn't
+    // open the toolbar popup for it). Only the prompt; the window closes when it's done.
+    async function initializePictureWindow(id) {
+        document.body.classList.remove('loading');
+        document.body.classList.add('picture-window');
+        el.app.hidden = true;
+        document.title = 'Unblock picture';
+        await loadConfig();
+        const details = await takePictureRequest(id);
+        try {
+            if (!details) {
+                await openDialog({
+                    title: 'Unblock picture',
+                    text: 'This request has expired. Right-click the picture again.',
+                    confirmLabel: 'OK', noCancel: true, submit: async () => ({ ok: true })
+                });
+            } else if (state.loadFailed) {
+                await openDialog({
+                    title: 'Unblock picture', text: 'The extension didn’t answer. Try again.',
+                    confirmLabel: 'OK', noCancel: true, submit: async () => ({ ok: true })
+                });
+            } else {
+                await unblockPicture(details);
+            }
+        } finally {
+            browser.runtime.sendMessage({ action: 'pictureRequestDone', id }).catch(() => {});
+            setTimeout(() => window.close(), 300);  // if the background couldn't close it
+        }
+    }
+
     async function initialize() {
         el.extensionVersion.textContent = 'v' + browser.runtime.getManifest().version;
+        const pictureId = new URLSearchParams(location.search).get('picture');
+        if (pictureId) return initializePictureWindow(pictureId);
         revealTimer = setTimeout(reveal, 500);
         renderAll();
-        await Promise.all([loadCurrentSite(), loadConfig()]);
+        const configLoaded = loadConfig();
+        await loadCurrentSite();
+        // Taken at once: the background opens a window instead if no popup takes it soon.
+        const pictureRequest = state.currentTabId !== null ? takePictureRequest() : Promise.resolve(null);
+        await configLoaded;
         renderAll();
+        const details = await pictureRequest;
+        if (details && state.configLoaded) {
+            reveal();
+            unblockPicture(details).catch(error => console.error('Unblock picture failed:', error));
+        }
         await Promise.all([loadStats(), checkEngine()]);
         reveal();
 

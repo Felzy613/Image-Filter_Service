@@ -42,6 +42,11 @@
     
     // The exact URL an <img> was approved to display (see pinSource / revealWhenShowing).
     const APPROVED = 'data-filter-approved';
+    // Shown as it is because the person unblocked this picture (right-click → Unblock
+    // Picture…; picture rules in exclusions.js). Checked again when the rule ends.
+    const UNBLOCKED = 'data-ifs-unblocked';
+    const isUnblocked = url => !!(globalThis.__ifs && globalThis.__ifs.isUnblockedUrl &&
+                                  globalThis.__ifs.isUnblockedUrl(url));
 
     // Each check of an <img> is a numbered round. If the page changes the image while a
     // check is in flight, a new round starts; the old round's result is discarded — never
@@ -106,6 +111,7 @@
             el.removeAttribute('data-filter-srcset');
         });
         queryAllRoots(`img[${APPROVED}]`).forEach(img => img.removeAttribute(APPROVED));
+        queryAllRoots(`img[${UNBLOCKED}]`).forEach(img => img.removeAttribute(UNBLOCKED));
         queryAllRoots(`img[${config.processedAttribute}]`).forEach(img => {
             // Restore original src if we replaced it with a filtered version (only then: setting
             // the same URL again would make the browser load it again).
@@ -515,6 +521,12 @@
         }
         if (!src) return;
 
+        // Unblocked by the person: shown exactly as it is, never read or sent.
+        if (isUnblocked(src)) {
+            showUnblocked(img, src);
+            return;
+        }
+
         if (processingQueue.size >= MAX_CONCURRENT) {
             return; // Will be picked up on next scan
         }
@@ -526,6 +538,7 @@
                 // IMMEDIATELY hide, then apply result from cache
                 img.setAttribute(config.originalSrcAttribute, src);
                 img.removeAttribute(APPROVED);
+                img.removeAttribute(UNBLOCKED);
                 img.style.opacity = '0';
                 img.setAttribute(config.processedAttribute, 'processing');
                 // No skin: show the original; skin: show the filtered version.
@@ -538,6 +551,7 @@
         // IMMEDIATELY hide the image before processing - critical for religious compliance
         img.setAttribute(config.originalSrcAttribute, src);
         img.removeAttribute(APPROVED);
+        img.removeAttribute(UNBLOCKED);
         img.style.opacity = '0';
         const round = newRound(img);
         img.style.transition = 'opacity 0.3s';
@@ -669,11 +683,40 @@
         img.style.opacity = '1';
     }
 
+    // Show an unblocked picture: the original, pinned like any approved picture (so the page
+    // can't swap another candidate in), revealed once the element shows exactly it. From a
+    // greyed picture it is hidden for the moment the original takes to load.
+    function showUnblocked(img, src) {
+        img.setAttribute(config.originalSrcAttribute, src);
+        img.removeAttribute(APPROVED);
+        img.setAttribute(UNBLOCKED, '');
+        img.style.opacity = '0';
+        img.style.transition = 'opacity 0.3s';
+        img.setAttribute(config.processedAttribute, 'processing');
+        revealWhenShowing(img, src, newRound(img));
+    }
+
+    // Picture rules changed (content-core.js IFS.setImageRules): `changed(url)` says whether
+    // that address was unblocked or blocked again just now.
+    function imageRulesChanged(changed) {
+        if (!config.isEnabled) return;
+        queryAllRoots(`img[${config.originalSrcAttribute}]`).forEach(img => {
+            const original = img.getAttribute(config.originalSrcAttribute);
+            if (!changed(original)) return;
+            if (isUnblocked(original)) {
+                if (!img.hasAttribute(UNBLOCKED)) showUnblocked(img, original);
+            } else if (img.hasAttribute(UNBLOCKED)) {
+                recheck(img);  // hidden at once, then checked like any picture
+            }
+        });
+    }
+
     // Hide again and re-check (the page changed what this element would display).
     function recheck(img) {
         img.removeAttribute(config.processedAttribute);   // hide rule applies immediately
         img.removeAttribute(config.originalSrcAttribute);
         img.removeAttribute(APPROVED);
+        img.removeAttribute(UNBLOCKED);
         newRound(img);                                    // anything in flight is now stale
         // Next task: lets the browser settle which picture it will show (srcset/<picture>).
         setTimeout(() => {
@@ -798,6 +841,7 @@
     // Let content-core.js hand us <img>s inside shadow roots.
     if (globalThis.__ifs) {
         globalThis.__ifs.img = {
+            imageRulesChanged,
             handleMutations: handleImgMutations,
             scanRoot(root) {
                 if (!config.isEnabled) return;
@@ -887,13 +931,134 @@
         if (!retryTimer) retryTimer = setTimeout(retryFailedImages, retryDelay);
     }
 
+    // --- Right-click → "Unblock Picture…" ------------------------------------------------
+    // The menu item is the background's (Mac only: Safari on iPhone/iPad has no extension menu
+    // items). When it is chosen, the background asks this page which picture was right-clicked.
+    // The <img> Safari reports (its address is our greyed version's) comes first; otherwise
+    // whatever we show under the pointer, topmost first, so a picture under a transparent
+    // overlay (Instagram) or drawn as a CSS background is found too. Only the frame that saw the
+    // right-click answers.
+    let lastContext = null;
+    window.addEventListener('contextmenu', event => {
+        lastContext = {
+            x: event.clientX, y: event.clientY, at: Date.now(),
+            path: event.composedPath ? event.composedPath() : [event.target]
+        };
+    }, { capture: true, passive: true });
+
+    // Every element under a point, topmost first, inside (open) shadow roots too.
+    function elementsAt(x, y) {
+        const out = [];
+        const visit = (root, depth) => {
+            let list = [];
+            try { list = root.elementsFromPoint(x, y); } catch { return; }
+            for (const el of list) {
+                if (out.includes(el)) continue;
+                out.push(el);
+                if (el.shadowRoot && depth < 8) visit(el.shadowRoot, depth + 1);
+            }
+        };
+        visit(document, 0);
+        return out;
+    }
+
+    // The addresses in a srcset (URLs may contain commas, e.g. Cloudinary's w_400,c_fill).
+    function srcsetUrls(srcset) {
+        const urls = [];
+        const text = String(srcset || '');
+        let i = 0;
+        while (i < text.length) {
+            while (i < text.length && (text[i] === ',' || /\s/.test(text[i]))) i++;
+            const start = i;
+            while (i < text.length && !/\s/.test(text[i])) i++;
+            let url = text.slice(start, i);
+            let ended = false;
+            while (url.endsWith(',')) { url = url.slice(0, -1); ended = true; }
+            if (url) urls.push(url);
+            if (ended) continue;
+            let depth = 0;  // descriptors, up to the next comma
+            while (i < text.length) {
+                const c = text[i++];
+                if (c === '(') depth++;
+                else if (c === ')') depth = Math.max(0, depth - 1);
+                else if (c === ',' && depth === 0) break;
+            }
+        }
+        return urls;
+    }
+
+    // What a visible <img> of ours shows: its original address plus the other sizes the page
+    // offered (srcset / <picture> sources, kept aside by pinSource), and whether it is greyed.
+    function describeImg(el) {
+        if (el.tagName !== 'IMG' || el.getAttribute(config.processedAttribute) !== 'true') return null;
+        const original = el.getAttribute(config.originalSrcAttribute);
+        if (!original) return null;
+        const approved = el.getAttribute(APPROVED) || '';
+        const urls = [absoluteUrl(original)];
+        const sets = [el.getAttribute('data-filter-srcset'), el.getAttribute('srcset')];
+        const parent = el.parentElement;
+        if (parent && parent.tagName === 'PICTURE') {
+            parent.querySelectorAll('source').forEach(source => {
+                sets.push(source.getAttribute('data-filter-srcset'), source.getAttribute('srcset'));
+            });
+        }
+        for (const set of sets) {
+            for (const url of srcsetUrls(set)) {
+                const full = absoluteUrl(url);
+                if (!urls.includes(full)) urls.push(full);
+            }
+        }
+        return {
+            filtered: !el.hasAttribute(UNBLOCKED) && approved !== absoluteUrl(original),
+            unblocked: el.hasAttribute(UNBLOCKED),
+            urls
+        };
+    }
+    if (globalThis.__ifs && globalThis.__ifs.pictureDescribers) globalThis.__ifs.pictureDescribers.push(describeImg);
+
+    function describeContextPicture(srcUrl) {
+        const recent = lastContext && Date.now() - lastContext.at < 60000 ? lastContext : null;
+        if (!recent) return null;  // not right-clicked in this frame
+        if (!config.isEnabled) return { found: false, notFiltered: true };
+        const describe = globalThis.__ifs && globalThis.__ifs.describePicture
+            ? globalThis.__ifs.describePicture : describeImg;
+        const candidates = [];
+        const add = el => { if (el && el.nodeType === 1 && !candidates.includes(el)) candidates.push(el); };
+        if (srcUrl) {
+            const same = img => img.tagName === 'IMG' && (img.currentSrc === srcUrl || img.src === srcUrl);
+            add(recent.path.find(n => n && n.nodeType === 1 && same(n)));
+            if (!candidates.length) queryAllRoots('img').filter(same).slice(0, 1).forEach(add);
+        }
+        for (const el of elementsAt(recent.x, recent.y)) add(el);
+        for (const el of recent.path) add(el);
+        // The first thing we show there decides: a clean picture over a greyed background is
+        // what the person sees, so it isn't "the greyed picture there".
+        for (const el of candidates) {
+            const found = describe(el);
+            if (!found) continue;
+            const urls = found.urls.filter(u => /^https?:/i.test(u)).slice(0, 25);
+            if (!urls.length) return { found: true, filtered: !!found.filtered, noAddress: true };
+            return { found: true, filtered: !!found.filtered, unblocked: !!found.unblocked, urls };
+        }
+        return { found: false };
+    }
+
     // Listen for messages from background script
     if (api) api.runtime.onMessage.addListener((request, sender, sendResponse) => {
+        if (request.action === 'describeContextPicture') {
+            const answer = describeContextPicture(typeof request.srcUrl === 'string' ? request.srcUrl : '');
+            if (answer) sendResponse(answer);
+            return false;
+        }
+
         if (request.action === 'updateConfig') {
             // Respond to enable/disable toggle from the popup (iOS only; the background
             // always reports `true` on the Mac)
             if (request.isEnabled !== undefined) globalEnabled = request.isEnabled !== false;
-            if (Array.isArray(request.exclusions)) exclusions = readRules(request.exclusions);
+            if (Array.isArray(request.exclusions)) {
+                exclusions = readRules(request.exclusions);
+                if (globalThis.__ifs && globalThis.__ifs.setImageRules) globalThis.__ifs.setImageRules(exclusions);
+            }
             if (request.isEnabled !== undefined || Array.isArray(request.exclusions)) applyEnabled();
         }
 
@@ -930,6 +1095,8 @@
         // closed the same way (background.js writes `platform` each time it loads).
         globalEnabled = result.platform === 'ios' ? result.isEnabled !== false : true;
         exclusions = readRules(Array.isArray(result.exclusions) ? result.exclusions : result.excludedSites);
+        // Before the first decision, so unblocked pictures are never read or sent.
+        if (globalThis.__ifs && globalThis.__ifs.setImageRules) globalThis.__ifs.setImageRules(exclusions);
         applyEnabled();
     }).catch(err => {
         log('Failed to load initial config, filtering this page:', err);
