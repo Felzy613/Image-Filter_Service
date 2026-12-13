@@ -608,7 +608,7 @@
             try {
                 menus.create({
                     id: PICTURE_MENU_ID,
-                    title: 'Unblock Picture…',
+                    title: 'Unblock Picture\u2026',  // escaped: Safari reads this page as Latin-1 ("Pictureâ€¦")
                     contexts: ['image', 'link', 'page', 'frame']
                 }, () => void browser.runtime.lastError);
             } catch (error) {

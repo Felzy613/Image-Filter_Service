@@ -1074,7 +1074,7 @@
             // them up and checks them again.
             const reset = requeueFailedImages();
             retryDelay = RETRY_MIN_MS;
-            if (reset > 0) log(`Filter ready — queued ${reset} failed image(s) for retry`);
+            if (reset > 0) log(`Filter ready \u2014 queued ${reset} failed image(s) for retry`);
         }
     });
 

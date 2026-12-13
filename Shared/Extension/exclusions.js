@@ -335,7 +335,7 @@
         try { name = decodeURIComponent(segment); } catch { /* keep it as it is */ }
         name = name.trim();
         if (!name) return host;
-        return name.length > 48 ? name.slice(0, 45) + '…' : name;
+        return name.length > 48 ? name.slice(0, 45) + '\u2026' : name;
     }
 
     // describeMatch, plus where a picture was unblocked: { title, kind }.
