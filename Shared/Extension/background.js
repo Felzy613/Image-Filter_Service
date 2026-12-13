@@ -296,6 +296,7 @@
                     filteredImageUrl: analysis.filteredImageUrl
                 };
             }
+            if (engine.delegate) stats.delegate = engine.delegate;  // CPU after a GPU failure
             const ms = performance.now() - started;
             if (countStats) {
                 stats.avgMs = stats.processed === 0 ? ms : stats.avgMs * 0.9 + ms * 0.1;

@@ -136,18 +136,22 @@ async function loadSegmenter(which) {
 // inference than CPU (iOS Simulator: ~30 ms vs ~180 ms, near-identical masks); if WebGL
 // isn't available or fails, fall back to CPU. Concurrent callers share the promise; a
 // failed load is forgotten so the next call retries.
+let gpuFailed = false;  // a GPU segmenter failed: CPU from then on, until release()
 export function init() {
     if (!segmenterPromise) {
-        segmenterPromise = (async () => {
+        const loading = (async () => {
             ensureDocumentBody();
-            try {
-                return await loadSegmenter('GPU');
-            } catch (error) {
-                console.warn('[Image Filter engine] GPU delegate unavailable, using CPU:', error);
-                return loadSegmenter('CPU');
+            if (!gpuFailed) {
+                try {
+                    return await loadSegmenter('GPU');
+                } catch (error) {
+                    console.warn('[Image Filter engine] GPU delegate unavailable, using CPU:', error);
+                }
             }
+            return loadSegmenter('CPU');
         })();
-        segmenterPromise.catch(() => { segmenterPromise = null; });
+        segmenterPromise = loading;
+        loading.catch(() => { if (segmenterPromise === loading) segmenterPromise = null; });
     }
     return segmenterPromise;
 }
@@ -160,6 +164,7 @@ export function release() {
     activeSegmenter = null;
     segmenterPromise = null;
     delegate = null;
+    gpuFailed = false;  // the next load tries the GPU again
     if (segmenter) {
         try { segmenter.close(); } catch { /* already gone */ }
     }
@@ -170,16 +175,33 @@ export function release() {
     }
 }
 
-// If the GPU path breaks mid-session (e.g. WebGL context lost), rebuild on CPU once.
-// Callers that hit the same broken segmenter share the replacement.
-function fallBackToCpu(failed, error) {
-    if (failed !== activeSegmenter) return init();
-    console.warn('[Image Filter engine] GPU segmentation failed, switching to CPU:', error);
-    activeSegmenter = null;
-    try { failed.close(); } catch { /* already broken */ }
-    segmenterPromise = loadSegmenter('CPU');
-    segmenterPromise.catch(() => { segmenterPromise = null; });
-    return segmenterPromise;
+// A segmenter that failed once is never used again. MediaPipe moves an image-mode task's
+// clock forward only when a result comes out, so after a call that fails partway, every later
+// call reuses that timestamp and fails as well ("Packet timestamp mismatch … expected N+1 but
+// received N") for as long as the segmenter lives. Found in Safari 27.2 on a Mac (1.14.0): one
+// failure on the GPU switched to CPU, a second one stuck the CPU segmenter, and from then on
+// every picture stayed hidden (the engine is only released after 10 idle minutes, which never
+// came while pages kept sending pictures). The first failure itself was not reproduced: 144
+// checks of every size pass in a Safari page on both GPU and CPU.
+function discardSegmenter(segmenter) {
+    if (segmenterDelegates.get(segmenter) === 'GPU') gpuFailed = true;
+    if (segmenter === activeSegmenter) {
+        activeSegmenter = null;
+        segmenterPromise = null;
+        delegate = null;
+    }
+    try { segmenter.close(); } catch { /* already broken */ }
+}
+
+// Build a replacement (CPU once a GPU one has failed: e.g. WebGL context lost). Callers that
+// hit the same broken segmenter share the replacement.
+function replaceSegmenter(failed, error) {
+    if (failed === activeSegmenter) {
+        console.warn(`[Image Filter engine] ${segmenterDelegates.get(failed)} segmentation failed, ` +
+            'starting a new segmenter:', error);
+        discardSegmenter(failed);
+    }
+    return init();
 }
 
 // Python's round() (half to even), so sizes match the old server/app.py exactly.
@@ -661,11 +683,22 @@ export async function analyze(source, w, h, options = {}) {
     try {
         return detect(segmenter, source, w, h, mode);
     } catch (error) {
-        // Only a failing GPU is worth retrying on CPU (not e.g. a tainted canvas).
-        if (!error.fromSegmenter || error.name === 'SecurityError' ||
-            segmenterDelegates.get(segmenter) !== 'GPU') throw error;
-        return detect(await fallBackToCpu(segmenter, error), source, w, h, mode);
+        // Only a failing segmenter is replaced and retried (not e.g. a tainted canvas).
+        if (!brokeSegmenter(error)) throw error;
+        const fresh = await replaceSegmenter(segmenter, error);
+        try {
+            return detect(fresh, source, w, h, mode);
+        } catch (retryError) {
+            // Broken again by this very picture: drop that one too, so the next picture starts
+            // on a working segmenter. This picture fails (stays hidden, retried later).
+            if (brokeSegmenter(retryError)) discardSegmenter(fresh);
+            throw retryError;
+        }
     }
+}
+
+function brokeSegmenter(error) {
+    return !!(error && error.fromSegmenter && error.name !== 'SecurityError');
 }
 
 // Grey overlay: paint the small mask as grey with alpha, then let drawImage's bilinear
