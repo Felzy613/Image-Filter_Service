@@ -237,6 +237,7 @@
             deviceEnginePromise = import(browser.runtime.getURL('ondevice/engine.js'))
                 .then(async engine => {
                     await engine.init();
+                    deviceLastUse = Date.now();  // or the idle check below releases it within 15 s, before any picture
                     stats.engineLoadMs = Math.round(performance.now() - started);
                     stats.delegate = engine.delegate;  // 'GPU' or 'CPU'
                     log(`Filter engine ready (${stats.delegate}) in ${stats.engineLoadMs}ms`);
@@ -254,6 +255,23 @@
         }
         return deviceEnginePromise;
     }
+
+    // Why the engine last had to start a new segmenter (GPU context lost…): kept in storage, as this
+    // page is unloaded after a short pause and the reason with it. `engineFailures` in getStats;
+    // only MediaPipe's / WebGL's own words, never an address.
+    let lastFailureAt = 0;
+    function noteEngineFailures(engine) {
+        const fresh = (engine.failures || []).filter(f => f.at > lastFailureAt);
+        if (!fresh.length) return;
+        lastFailureAt = fresh[fresh.length - 1].at;
+        stats.engineFailures = [...(stats.engineFailures || []), ...fresh].slice(-20);
+        browser.storage.local.set({ engineFailures: stats.engineFailures }).catch(() => {});
+    }
+    browser.storage.local.get('engineFailures').then(result => {
+        if (Array.isArray(result.engineFailures)) {
+            stats.engineFailures = [...result.engineFailures, ...(stats.engineFailures || [])].slice(-20);
+        }
+    }, () => {});
 
     // Everything that failed while the engine couldn't load is checked again now, in every tab
     // (content.js for <img>, content-core.js for every other kind of picture), instead of each
@@ -296,7 +314,8 @@
                     filteredImageUrl: analysis.filteredImageUrl
                 };
             }
-            if (engine.delegate) stats.delegate = engine.delegate;  // CPU after a GPU failure
+            if (engine.delegate) stats.delegate = engine.delegate;  // CPU for a while after GPU failures
+            noteEngineFailures(engine);
             const ms = performance.now() - started;
             if (countStats) {
                 stats.avgMs = stats.processed === 0 ? ms : stats.avgMs * 0.9 + ms * 0.1;
@@ -307,6 +326,7 @@
         } catch (error) {
             log('On-device filtering failed:', error && error.message);
             stats.failed++;
+            if (deviceEnginePromise) deviceEnginePromise.then(noteEngineFailures, () => {});
             // Fail closed: content.js keeps the image hidden and retries it later.
             return { success: true, filtered: false, filteredImageUrl: null,
                      error: (error && error.message) || 'On-device filtering failed', fallback: true };

@@ -15,7 +15,7 @@
 // Only difference: tiles bigger than 256px are shrunk to 256 (the model's input size) on a
 // canvas instead of inside MediaPipe — same masks (measured), ~15% faster.
 //
-// Modes (option `mode` of analyze / analyzeDataUrl / filterUrl):
+// Modes (option `mode` of analyzeDataUrl / filterUrl):
 //   'full' (default) — the full tiling: 5–9 inferences for a typical 512–768px image.
 //                      Use for pictures.
 //   'fast'           — for video frames: the whole-image pass plus square tiles as tall as
@@ -55,6 +55,7 @@ const MODEL_INPUT = 256;           // selfie_multiclass_256x256
 // Largest picture worth sending to analyzeDataUrl(): bigger ones are shrunk to this first.
 // Smaller ones lose skin on small people (see the tiling notes in CLAUDE.md).
 export const SEG_MAX = SEG_WORK_MAX;
+const DOWNLOAD_TIMEOUT_MS = 12000;  // filterUrl()
 const OUTPUT_MAX = 1280;           // load_image() max_dimension
 const SVG_MIN = 300;               // rasterise vector images at least this big
 export const OVERLAY_ALPHA = 1.0;  // 1.0 = fully grey
@@ -63,7 +64,9 @@ const FACE_SKIN = 3;               // 3 face-skin, 4 clothes, 5 others
 
 let segmenterPromise = null;
 let activeSegmenter = null;
+let generation = 0;           // bumped by release(): a load that finishes afterwards is dropped
 const segmenterDelegates = new WeakMap();
+const segmenterContexts = new WeakMap();  // segmenter → its WebGL2 context (CPU ones use one too)
 export let delegate = null;   // 'GPU' or 'CPU', whichever loaded
 
 // MediaPipe's WASM loader injects a <script> into document.body.
@@ -75,7 +78,7 @@ function ensureDocumentBody() {
 
 // (Streaming the model in as a ReadableStream was measured to use MORE memory — ~66 MB more
 // steady, ~80 MB higher peak — so the plain path is used.)
-function createSegmenter(which) {
+function createSegmenter(which, canvas) {
     const base = new URL('./', import.meta.url).href;
     return ImageSegmenter.createFromOptions(
         {
@@ -88,6 +91,7 @@ function createSegmenter(which) {
                 modelAssetPath: base + 'selfie_multiclass_256x256.tflite',
                 delegate: which
             },
+            canvas,  // ours, so its context can be watched (assertAlive)
             runningMode: 'IMAGE',
             outputCategoryMask: false,
             outputConfidenceMasks: true
@@ -116,44 +120,143 @@ function warmUp(segmenter) {
         checkGpuSum(result.confidenceMasks);
         skinProbability(result.confidenceMasks);
     });
+    assertAlive(segmenterContexts.get(segmenter));
 }
 
-async function loadSegmenter(which) {
-    const segmenter = await createSegmenter(which);
+// A segmenter that has proved it works (one inference), not in use yet.
+async function buildSegmenter(which) {
+    const canvas = document.createElement('canvas');
+    const segmenter = await createSegmenter(which, canvas);
+    segmenterDelegates.set(segmenter, which);
     try {
+        const gl = canvas.getContext('webgl2');  // the one MediaPipe made on it
+        if (!gl) throw new Error('No WebGL context to watch');
+        segmenterContexts.set(segmenter, gl);
+        if (which === 'GPU') gpuSumEnabled = true;  // a new context: self-test it afresh
         warmUp(segmenter);
     } catch (error) {
-        segmenter.close();
+        closeSegmenter(segmenter, { broken: true });
         throw error;
     }
-    delegate = which;
-    activeSegmenter = segmenter;
-    segmenterDelegates.set(segmenter, which);
     return segmenter;
 }
 
-// Load WASM + model once per background-page lifetime. GPU (WebGL2) is ~5× faster per
-// inference than CPU (iOS Simulator: ~30 ms vs ~180 ms, near-identical masks); if WebGL
-// isn't available or fails, fall back to CPU. Concurrent callers share the promise; a
-// failed load is forgotten so the next call retries.
-let gpuFailed = false;  // a GPU segmenter failed: CPU from then on, until release()
+// `broken`: it threw partway. Its WebAssembly was left in the middle of something, and close() can
+// then wait forever for work that never finishes, freezing this page and every check with it
+// (seen when one WebGL call threw). Dropped instead: garbage collection takes its memory.
+function closeSegmenter(segmenter, { broken = false } = {}) {
+    const gl = segmenterContexts.get(segmenter);
+    segmenterContexts.delete(segmenter);
+    if (!broken) {
+        try { segmenter.close(); } catch { /* already gone */ }
+    }
+    // Free the GPU side now: Safari allows a page only so many live WebGL contexts.
+    try {
+        const ext = gl && !gl.isContextLost() && gl.getExtension('WEBGL_lose_context');
+        if (ext) ext.loseContext();
+    } catch { /* gone */ }
+}
+
+// --- GPU or CPU ---------------------------------------------------------------------------
+// GPU (WebGL2) takes ~10–20 ms per inference in Safari on a Mac; the CPU (one WebAssembly
+// thread) ~250 ms, i.e. 2 s for an ordinary photo. So the CPU is only a stopgap. Until 1.14.2 a
+// single GPU failure meant CPU until the engine was released, which needs a pause in browsing:
+// found live on an M4 Max (2026-12-16), 203 pictures at 5.7 s each and pages that took a minute,
+// while a second engine in the same process ran on the GPU at 50 ms a picture.
+// Now a GPU failure builds a new GPU segmenter at once. Only when that fails too, or it fails
+// again soon after, does the CPU take over — for GPU_RETRY_MIN_MS, doubling up to
+// GPU_RETRY_MAX_MS — and then a new GPU one is built beside it and swapped in once it works.
+const GPU_RETRY_MIN_MS = 5000;
+const GPU_RETRY_MAX_MS = 5 * 60000;
+const GPU_STABLE_MS = 60000;     // no failure for this long: the next one counts as the first
+let gpuFailures = 0;             // in a row (see GPU_STABLE_MS)
+let gpuFailedAt = 0;
+let gpuBlockedUntil = 0;         // use the CPU until then
+let gpuComeback = null;          // the GPU segmenter being built while the CPU one works
+
+// The last few failures, for the popup's stats and for finding out why (background.js keeps
+// them in storage). No addresses or picture contents: only what MediaPipe / WebGL said.
+export const failures = [];
+function recordFailure(which, stage, error) {
+    failures.push({
+        at: Date.now(), delegate: which, stage,
+        message: String((error && error.message) || error).slice(0, 300)
+    });
+    if (failures.length > 8) failures.shift();
+}
+
+function gpuFailed(stage, error) {
+    recordFailure('GPU', stage, error);
+    const now = Date.now();
+    gpuFailures = now - gpuFailedAt > GPU_STABLE_MS + Math.max(0, gpuBlockedUntil - gpuFailedAt)
+        ? 1 : gpuFailures + 1;
+    gpuFailedAt = now;
+    // The first failure: straight back to the GPU, on a new context. (A failed load is not
+    // repeated at once: the CPU steps in.)
+    gpuBlockedUntil = gpuFailures === 1 && stage === 'segment' ? 0
+        : now + Math.min(GPU_RETRY_MAX_MS, GPU_RETRY_MIN_MS * 2 ** Math.max(0, gpuFailures - 2));
+}
+
+function adopt(segmenter) {
+    activeSegmenter = segmenter;
+    delegate = segmenterDelegates.get(segmenter);
+    return segmenter;
+}
+
+// Load WASM + model (~0.3–0.6 s). Concurrent callers share the promise; a failed load is
+// forgotten so the next call retries.
 export function init() {
     if (!segmenterPromise) {
+        const mine = generation;
         const loading = (async () => {
             ensureDocumentBody();
-            if (!gpuFailed) {
+            let segmenter = null;
+            if (Date.now() >= gpuBlockedUntil) {
                 try {
-                    return await loadSegmenter('GPU');
+                    segmenter = await buildSegmenter('GPU');
                 } catch (error) {
-                    console.warn('[Image Filter engine] GPU delegate unavailable, using CPU:', error);
+                    gpuFailed('load', error);
+                    console.warn('[Image Filter engine] GPU delegate unavailable, using CPU for now:', error);
                 }
             }
-            return loadSegmenter('CPU');
+            if (!segmenter) segmenter = await buildSegmenter('CPU');
+            if (mine !== generation) {  // released meanwhile
+                closeSegmenter(segmenter);
+                throw new Error('Engine released while loading');
+            }
+            return adopt(segmenter);
         })();
         segmenterPromise = loading;
         loading.catch(() => { if (segmenterPromise === loading) segmenterPromise = null; });
+    } else {
+        tryGpuAgain();
     }
     return segmenterPromise;
+}
+
+// On the CPU and the GPU's time-out is over: build a GPU segmenter beside the CPU one, which
+// keeps working meanwhile, and swap it in.
+function tryGpuAgain() {
+    if (gpuComeback || delegate !== 'CPU' || Date.now() < gpuBlockedUntil) return;
+    const mine = generation;
+    gpuComeback = (async () => {
+        let gpu;
+        try {
+            gpu = await buildSegmenter('GPU');
+        } catch (error) {
+            if (mine === generation) gpuFailed('load', error);
+            return;
+        }
+        if (mine !== generation || delegate !== 'CPU') {
+            closeSegmenter(gpu);
+            return;
+        }
+        const cpu = activeSegmenter;
+        segmenterPromise = Promise.resolve(adopt(gpu));
+        console.log('[Image Filter engine] back on the GPU');
+        // A check that was just handed the CPU one runs before the next task: close it after.
+        setTimeout(() => closeSegmenter(cpu), 0);
+    })().finally(() => { gpuComeback = null; });
 }
 
 // Free the model, the WebAssembly instance and the GPU resources. background.js calls this
@@ -161,13 +264,13 @@ export function init() {
 // as soon as a page opens). Only call it with no analysis in flight.
 export function release() {
     const segmenter = activeSegmenter;
+    generation++;
     activeSegmenter = null;
     segmenterPromise = null;
     delegate = null;
-    gpuFailed = false;  // the next load tries the GPU again
-    if (segmenter) {
-        try { segmenter.close(); } catch { /* already gone */ }
-    }
+    gpuFailures = 0;  // the next load tries the GPU again
+    gpuBlockedUntil = 0;
+    if (segmenter) closeSegmenter(segmenter);
     for (const name of Object.keys(canvases)) {
         canvases[name].width = 0;
         canvases[name].height = 0;
@@ -182,24 +285,28 @@ export function release() {
 // failure on the GPU switched to CPU, a second one stuck the CPU segmenter, and from then on
 // every picture stayed hidden (the engine is only released after 10 idle minutes, which never
 // came while pages kept sending pictures). The first failure itself was not reproduced: 144
-// checks of every size pass in a Safari page on both GPU and CPU.
-function discardSegmenter(segmenter) {
-    if (segmenterDelegates.get(segmenter) === 'GPU') gpuFailed = true;
+// checks of every size pass in a Safari page on both GPU and CPU. (`failures` records the next.)
+function discardSegmenter(segmenter, error) {
+    if (segmenterDelegates.get(segmenter) === 'GPU') {
+        if (segmenter === activeSegmenter) gpuFailed('segment', error);
+    } else {
+        recordFailure('CPU', 'segment', error);
+    }
     if (segmenter === activeSegmenter) {
         activeSegmenter = null;
         segmenterPromise = null;
         delegate = null;
     }
-    try { segmenter.close(); } catch { /* already broken */ }
+    closeSegmenter(segmenter, { broken: true });
 }
 
-// Build a replacement (CPU once a GPU one has failed: e.g. WebGL context lost). Callers that
-// hit the same broken segmenter share the replacement.
+// Build a replacement (which kind: gpuFailed). Callers that hit the same broken segmenter share
+// the replacement.
 function replaceSegmenter(failed, error) {
     if (failed === activeSegmenter) {
         console.warn(`[Image Filter engine] ${segmenterDelegates.get(failed)} segmentation failed, ` +
             'starting a new segmenter:', error);
-        discardSegmenter(failed);
+        discardSegmenter(failed, error);
     }
     return init();
 }
@@ -255,8 +362,8 @@ export function frameTiles(h, w) {
 }
 
 // --- Pixel helpers --------------------------------------------------------------------------
-// Reused scratch canvases. Everything between `await init()` and the result is synchronous,
-// so concurrent analyze() calls never interleave on them.
+// Reused scratch canvases. detect() is synchronous from start to end,
+// so concurrent checks never interleave on them.
 const canvases = {};
 function scratch(name, w, h) {
     let canvas = canvases[name];
@@ -480,10 +587,26 @@ function preservingGlState(gl, fn) {
     }
 }
 
+// A lost WebGL context (Safari's GPU process restarted, or it took the context away) raises no
+// error anywhere: MediaPipe goes on "working" and every mask reads back as zeros, i.e. "no
+// skin" — the picture would be shown unfiltered (found 2026-12-16 with WEBGL_lose_context: a
+// face came back clean in 5 ms, every time). So no mask counts unless its context is still
+// alive after it was read, and the GPU sum carries its own proof (the alpha its shader writes).
+class ContextLostError extends Error {
+    constructor() { super('WebGL context lost'); this.name = 'ContextLostError'; }
+}
+function contextOf(mask) {
+    return (mask.hasWebGLTexture() && mask.canvas && mask.canvas.getContext('webgl2')) || null;
+}
+function assertAlive(gl) {
+    if (gl && gl.isContextLost()) throw new ContextLostError();
+}
+
 // body + face summed on the GPU, as a Float32Array; null when that isn't possible.
 function sumOnGpu(body, face) {
     const gl = body.canvas && body.canvas.getContext('webgl2');
-    const summer = gl && !gl.isContextLost() && gpuSummer(gl);
+    assertAlive(gl);
+    const summer = gl && gpuSummer(gl);
     if (!summer) return null;
     const w = body.width, h = body.height;
     const texBody = body.getAsWebGLTexture(), texFace = face.getAsWebGLTexture();
@@ -521,6 +644,7 @@ function sumOnGpu(body, face) {
             gl.bindVertexArray(summer.vao);
             gl.viewport(0, 0, w, h);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
+            summer.pixels.fill(0);
             gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, summer.pixels);
         } finally {
             for (const [unit, tex, min, mag] of filters) {
@@ -531,8 +655,14 @@ function sumOnGpu(body, face) {
             }
         }
     });
+    assertAlive(gl);
     const px = summer.pixels, out = new Float32Array(w * h);
-    for (let i = 0, j = 0; i < out.length; i++, j += 4) out[i] = (px[j] * 256 + px[j + 1]) / 65535;
+    let drawn = 255;
+    for (let i = 0, j = 0; i < out.length; i++, j += 4) {
+        out[i] = (px[j] * 256 + px[j + 1]) / 65535;
+        drawn &= px[j + 3];
+    }
+    if (drawn !== 255) throw new Error('GPU mask sum was not drawn');
     return out;
 }
 
@@ -546,16 +676,20 @@ function sumOnCpu(body, face) {
 // P(body-skin) + P(face-skin) for one result; call inside the segment callback.
 function skinProbability(masks) {
     const body = masks[BODY_SKIN], face = masks[FACE_SKIN];
+    const gl = contextOf(body);
     if (gpuSumEnabled && body.hasWebGLTexture() && face.hasWebGLTexture()) {
         try {
             const sum = sumOnGpu(body, face);
             if (sum) return sum;
         } catch (error) {
+            assertAlive(gl);  // lost: the floats would read as zeros too
             console.warn('[Image Filter engine] GPU mask sum failed, reading floats:', error);
         }
         gpuSumEnabled = false;
     }
-    return sumOnCpu(body, face);
+    const sum = sumOnCpu(body, face);
+    assertAlive(gl);
+    return sum;
 }
 
 // Self-test at warm-up: the GPU sum must match the float readback on a non-uniform mask.
@@ -592,6 +726,7 @@ function segmentInto(segmenter, input, prob, workW, ox, oy, w, h) {
             mh = masks[BODY_SKIN].height;
             skin = skinProbability(masks);
         });
+        assertAlive(segmenterContexts.get(segmenter));
     } catch (error) {
         throw Object.assign(error instanceof Error ? error : new Error(String(error)),
             { fromSegmenter: true });
@@ -674,28 +809,33 @@ function detect(segmenter, source, w, h, mode) {
     };
 }
 
-// Find skin in a decoded image (canvas, ImageBitmap, <img>, …) of size w×h. The mask comes
-// back at work resolution (≤768px), run-length encoded; callers upscale it bilinearly.
-// options.mode: 'full' (default), 'fast' (video frames) or 'single' — see the top.
-export async function analyze(source, w, h, options = {}) {
-    const mode = ['fast', 'single'].includes(options.mode) ? options.mode : 'full';
-    const segmenter = await init();
-    try {
-        return detect(segmenter, source, w, h, mode);
-    } catch (error) {
-        // Only a failing segmenter is replaced and retried (not e.g. a tainted canvas).
-        if (!brokeSegmenter(error)) throw error;
-        const fresh = await replaceSegmenter(segmenter, error);
+// Find skin in a picture. `decode` gives it decoded, { source, w, h, close }, and may be called
+// again: a segmenter that breaks is replaced and the picture tried once more — on the GPU with a
+// new context, then (if that breaks as well) on the CPU. After that this picture fails: it
+// stays hidden and is retried later, on a working segmenter.
+// It is decoded anew for every attempt, and only once the segmenter exists: when Safari's GPU
+// process dies, decoded pictures and canvases go blank with it ("no skin"), and the only sign
+// is that a WebGL context older than the picture is lost. `use(image, analysis)` makes the result.
+async function checkPicture(decode, mode, use) {
+    let segmenter = await init();
+    for (let attempt = 1; ; attempt++) {
+        const image = await decode();
         try {
-            return detect(fresh, source, w, h, mode);
-        } catch (retryError) {
-            // Broken again by this very picture: drop that one too, so the next picture starts
-            // on a working segmenter. This picture fails (stays hidden, retried later).
-            if (brokeSegmenter(retryError)) discardSegmenter(fresh);
-            throw retryError;
+            return await use(image, detect(segmenter, image.source, image.w, image.h, mode));
+        } catch (error) {
+            // Only a failing segmenter is replaced (not e.g. a tainted canvas).
+            if (!brokeSegmenter(error)) throw error;
+            if (attempt === 3) {
+                discardSegmenter(segmenter, error);
+                throw error;
+            }
+            segmenter = await replaceSegmenter(segmenter, error);
+        } finally {
+            image.close();
         }
     }
 }
+const modeOf = options => (['fast', 'single'].includes(options.mode) ? options.mode : 'full');
 
 function brokeSegmenter(error) {
     return !!(error && error.fromSegmenter && error.name !== 'SecurityError');
@@ -781,12 +921,16 @@ async function decodeBlob(blob) {
 // allowed on, so it downloads and filters the image itself.
 export async function filterUrl(url, options = {}) {
     const t0 = performance.now();
-    const response = await fetch(url);
+    // Give up before the content script does (20 s), so a dead host frees its place and is retried.
+    const response = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
     if (!response.ok) throw new Error(`Image download failed: ${response.status}`);
-    const image = await decodeBlob(await response.blob());
-    try {
-        const decodeMs = performance.now() - t0;
-        const analysis = await analyze(image.source, image.w, image.h, options);
+    const blob = await response.blob();
+    let decodeMs = 0;
+    return checkPicture(async () => {
+        const image = await decodeBlob(blob);
+        decodeMs = performance.now() - t0;
+        return image;
+    }, modeOf(options), (image, analysis) => {
         let filteredImageUrl = null;
         if (analysis.containsSkin) {
             const out = fitWithin(image.w, image.h, OUTPUT_MAX);
@@ -802,20 +946,19 @@ export async function filterUrl(url, options = {}) {
             canvas.width = canvas.height = 0;
         }
         return { ...analysis, mask: undefined, filteredImageUrl, decodeMs };
-    } finally {
-        image.close();
-    }
+    });
 }
 
-// Segment a picture the content script already shrank (≤ SEG_MAX) and sent as a data URL.
-// options.mode: 'full' (default), 'fast' (video frames) or 'single'.
+// Segment a picture the content script already shrank (≤ SEG_MAX) and sent as a data URL. The
+// mask comes back at work resolution (≤768px), run-length encoded; callers upscale it bilinearly.
+// options.mode: 'full' (default), 'fast' (video frames) or 'single' — see the top.
 export async function analyzeDataUrl(dataUrl, options = {}) {
     const t0 = performance.now();
-    const image = await decodeBlob(await (await fetch(dataUrl)).blob());
-    try {
-        const decodeMs = performance.now() - t0;
-        return { ...(await analyze(image.source, image.w, image.h, options)), decodeMs };
-    } finally {
-        image.close();
-    }
+    const blob = await (await fetch(dataUrl)).blob();
+    let decodeMs = 0;
+    return checkPicture(async () => {
+        const image = await decodeBlob(blob);
+        decodeMs = performance.now() - t0;
+        return image;
+    }, modeOf(options), (image, analysis) => ({ ...analysis, decodeMs }));
 }

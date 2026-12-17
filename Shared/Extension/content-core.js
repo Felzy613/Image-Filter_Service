@@ -682,18 +682,55 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
         return image;
     };
 
-    // At most a few checks in flight from this frame (the background works one at a time).
-    let active = 0;
+    // Places for the checks in flight from this frame: `max` of them, because the background works
+    // on one picture at a time and more would only hold more decoded copies. A check that is still
+    // waiting for its download after STALL_MS gives its place up and goes on without one (at most
+    // MAX_STALLED of those): a few dead hosts — blocked ads and trackers whose connection just
+    // hangs — used to hold every place until the 20 s time-out, with the rest of the page waiting.
+    // take() returns the place or null; place.loaded() once the picture's pixels are on their way
+    // to the engine (from then on it isn't a download that keeps it); place.free() when done.
+    // onFree: a place came free.
+    const STALL_MS = 1500;
+    const MAX_STALLED = 12;
+    IFS.makePlaces = function (max, onFree) {
+        let active = 0, stalled = 0;
+        return {
+            full: () => active >= max,
+            take() {
+                if (active >= max) return null;
+                active++;
+                let state = 'active';
+                const timer = setTimeout(() => {
+                    if (state !== 'active' || stalled >= MAX_STALLED) return;
+                    state = 'stalled';
+                    active--;
+                    stalled++;
+                    onFree();
+                }, STALL_MS);
+                return {
+                    loaded: () => clearTimeout(timer),
+                    free() {
+                        if (state === 'done') return;
+                        clearTimeout(timer);
+                        if (state === 'stalled') stalled--; else active--;
+                        state = 'done';
+                        onFree();
+                    }
+                };
+            }
+        };
+    };
+
     const waiting = [];
+    const places = IFS.makePlaces(3, () => {
+        while (waiting.length && !places.full()) waiting.shift()(places.take());
+    });
     async function limited(task) {
-        if (active >= 3) await new Promise(resolve => waiting.push(resolve));
-        active++;
+        const place = (!waiting.length && places.take()) || await new Promise(resolve => waiting.push(resolve));
         try {
-            return await task();
+            return await task(place);
         } finally {
-            active--;
-            const next = waiting.shift();
-            if (next) next();
+            place.free();
         }
     }
 
@@ -728,7 +765,7 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
         const key = url + '|' + (maxOut > 640 ? 'L' : 'S');
         let pending = pictureCache.get(key);
         if (!pending) {
-            pending = limited(() => withTimeout(checkUrlNow(url, maxOut), CHECK_TIMEOUT_MS * 2))
+            pending = limited(place => withTimeout(checkUrlNow(url, maxOut, place), CHECK_TIMEOUT_MS * 2))
                 .catch(() => ({ failed: true }));
             pictureCache.set(key, pending);
             pending.then(r => { if (r.failed) pictureCache.delete(key); });
@@ -736,7 +773,7 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
         return pending;
     };
 
-    async function checkUrlNow(url, maxOut) {
+    async function checkUrlNow(url, maxOut, place) {
         if (!(await IFS.mayCheck())) return { failed: true };  // not filtered here: never read or sent
         // Asked before the settings were read (CSS pictures are probed from the start): the
         // picture rules are known now, and an unblocked picture is never read or sent.
@@ -752,6 +789,7 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
         } catch {
             image = null;  // not readable here (CORS): the background downloads it itself
         }
+        if (imageData) place.loaded();
         const response = await send({ action: 'filterImage', imageUrl: url, imageData, maxDim: maxOut });
         if (!isOk(response)) return { failed: true };
         if (response.filtered === false) return { clean: true };

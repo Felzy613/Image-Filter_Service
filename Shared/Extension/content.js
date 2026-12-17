@@ -73,6 +73,22 @@
     // The engine checks one image at a time; more in flight only means more decoded copies held
     // in memory (iOS limits it), not faster results.
     const MAX_CONCURRENT = 4;
+    // A check that waits long for a download doesn't keep its place (IFS.makePlaces).
+    const places = globalThis.__ifs.makePlaces(MAX_CONCURRENT, () => pump());
+
+    // A place came free: start the next picture now. (Until 1.14.2 only the 250 ms scan did — once
+    // a second on a page that had gone still — so the engine, at ~50 ms a picture, mostly waited.)
+    // One scan for all the places that come free within PUMP_MS; checks in flight keep the engine
+    // busy that long. Not in a hidden tab: the one being looked at comes first.
+    const PUMP_MS = 30;
+    let pumpTimer = null;
+    function pump() {
+        if (pumpTimer || document.hidden || !config.isEnabled) return;
+        pumpTimer = setTimeout(() => {
+            pumpTimer = null;
+            scanAndProcessImages();
+        }, PUMP_MS);
+    }
 
     // Output size bounds for a filtered picture (paintFilteredImage): the element's rendered
     // display size × devicePixelRatio, at least MIN_ENCODE_DIM, at most MAX_ENCODE_DIM.
@@ -472,7 +488,7 @@
         }
     }
 
-    async function requestOnDevice(src, pageImg) {
+    async function requestOnDevice(src, pageImg, place) {
         let image = null, imageData = null;
         // Fast path: the page already downloaded this image. If its pixels are readable
         // (same-origin or CORS-enabled), use it instead of fetching and decoding a copy.
@@ -495,6 +511,7 @@
             }
         }
         if (!api) throw new Error('No extension API in this tab');
+        if (imageData) place.loaded();
         const response = await api.runtime.sendMessage({
             action: 'filterImage',
             imageUrl: src,
@@ -527,10 +544,6 @@
             return;
         }
 
-        if (processingQueue.size >= MAX_CONCURRENT) {
-            return; // Will be picked up on next scan
-        }
-
         // Check URL cache before any work
         if (imageCache.has(src)) {
             const entry = imageCache.get(src);
@@ -547,6 +560,9 @@
             }
             imageCache.delete(src);
         }
+
+        const place = places.take();
+        if (!place) return;  // picked up when one comes free (pump)
 
         // IMMEDIATELY hide the image before processing - critical for religious compliance
         img.setAttribute(config.originalSrcAttribute, src);
@@ -574,7 +590,7 @@
             // clientWidth/clientHeight are the CSS layout pixels (pre-DPR).
             const displayHint = { w: img.clientWidth || 0, h: img.clientHeight || 0 };
 
-            ({ response, image } = await withTimeout(requestOnDevice(src, img)));
+            ({ response, image } = await withTimeout(requestOnDevice(src, img, place)));
 
             if (!wanted()) return;
 
@@ -614,6 +630,7 @@
             if (wanted()) img.setAttribute(config.processedAttribute, 'failed');
         } finally {
             processingQueue.delete(src);
+            place.free();
             // Our own decoded copy (not the page's <img>): let it go now rather than at GC.
             if (image && image !== img) image.src = '';
         }
@@ -725,13 +742,12 @@
     }
     
     // Function to check if element is in viewport or near it
-    function isNearViewport(el) {
+    function isNearViewport(el, margin = window.innerHeight || document.documentElement.clientHeight) {
         const rect = el.getBoundingClientRect();
         const windowHeight = window.innerHeight || document.documentElement.clientHeight;
         const windowWidth = window.innerWidth || document.documentElement.clientWidth;
         
-        // Consider images within 2x viewport height/width
-        const margin = windowHeight;
+        // By default, images within one more screen above or below count as near
         return rect.bottom >= -margin && rect.top <= windowHeight + margin &&
                rect.right >= 0 && rect.left <= windowWidth;
     }
@@ -746,23 +762,18 @@
         // so long pages don't re-walk every image every 250ms).
         const images = queryAllRoots(`img:not([${config.processedAttribute}])`);
         
-        // Prioritize visible images first
-        const visibleImages = [];
-        const invisibleImages = [];
-        
+        // On screen first, then near it, then the rest. Nothing is measured while every place is
+        // taken: only pictures that need none (already checked, or unblocked) can go on then.
+        const full = places.full();
+        const onScreen = [], near = [], rest = [];
         images.forEach(img => {
-            if (shouldProcessImage(img)) {
-                if (isNearViewport(img)) {
-                    visibleImages.push(img);
-                } else {
-                    invisibleImages.push(img);
-                }
-            }
+            if (!shouldProcessImage(img)) return;
+            if (full) rest.push(img);
+            else if (!isNearViewport(img)) rest.push(img);
+            else if (isNearViewport(img, 0)) onScreen.push(img);
+            else near.push(img);
         });
-        
-        // Process visible images first, then invisible ones
-        visibleImages.forEach(img => processImage(img));
-        invisibleImages.forEach(img => processImage(img));
+        for (const img of [...onScreen, ...near, ...rest]) processImage(img);
     }
     
     // CSS background images: content-backgrounds.js.
