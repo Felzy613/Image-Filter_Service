@@ -123,9 +123,57 @@ function warmUp(segmenter) {
     assertAlive(segmenterContexts.get(segmenter));
 }
 
+// --- No questions to the GPU process --------------------------------------------------------
+// In Safari WebGL runs in another process. Commands are queued to it, but a call that returns
+// something (fenceSync, isEnabled, most getParameter…) waits until everything queued before it has
+// been handled. macOS runs this page at its lowest priority while web pages load (it is hidden, so
+// it is napped: priority 4, efficiency cores), where every such wait costs far more: 175 ms a
+// picture instead of 95 (measured 2026-12-23, Safari 27.3). So the context MediaPipe works in
+// answers these here:
+//  - fences: MediaPipe makes ~17 per inference and never waits for one (they are for sharing
+//    textures between contexts; there is one here, whose commands run in order, and the
+//    readback at the end waits for all of them). It gets a stand-in.
+//  - the state our own drawing has to put back (preservingGlState) is noted as it is set.
+const glStates = new WeakMap();  // WebGL2 context → { caps, viewport, colorMask, activeTexture }
+const SAVED_CAPS = ['BLEND', 'DEPTH_TEST', 'SCISSOR_TEST', 'STENCIL_TEST', 'CULL_FACE', 'DITHER',
+    'RASTERIZER_DISCARD', 'SAMPLE_ALPHA_TO_COVERAGE', 'SAMPLE_COVERAGE'];
+function answerHere(gl) {
+    const state = {
+        caps: new Map(SAVED_CAPS.map(name => [gl[name], gl.isEnabled(gl[name])])),
+        viewport: Array.from(gl.getParameter(gl.VIEWPORT)),
+        colorMask: Array.from(gl.getParameter(gl.COLOR_WRITEMASK)),
+        activeTexture: gl.getParameter(gl.ACTIVE_TEXTURE)
+    };
+    glStates.set(gl, state);
+    const real = {};
+    for (const name of ['enable', 'disable', 'viewport', 'colorMask', 'activeTexture']) real[name] = gl[name].bind(gl);
+    gl.enable = cap => { if (state.caps.has(cap)) state.caps.set(cap, true); real.enable(cap); };
+    gl.disable = cap => { if (state.caps.has(cap)) state.caps.set(cap, false); real.disable(cap); };
+    gl.viewport = (x, y, w, h) => { state.viewport = [x, y, w, h]; real.viewport(x, y, w, h); };
+    gl.colorMask = (r, g, b, a) => { state.colorMask = [r, g, b, a]; real.colorMask(r, g, b, a); };
+    gl.activeTexture = unit => { state.activeTexture = unit; real.activeTexture(unit); };
+    gl.fenceSync = () => ({});
+    gl.deleteSync = () => {};
+    gl.isSync = sync => !!sync;
+    gl.waitSync = () => {};
+    // Not called today. If a MediaPipe upgrade starts to: wait for real, by finishing everything.
+    gl.clientWaitSync = () => { gl.finish(); return gl.CONDITION_SATISFIED; };
+    gl.getSyncParameter = () => { gl.finish(); return gl.SIGNALED; };
+}
+function makeEngineCanvas() {
+    const canvas = document.createElement('canvas');
+    const getContext = canvas.getContext;
+    canvas.getContext = function (kind, attributes) {
+        const context = getContext.call(canvas, kind, attributes);
+        if (context && kind === 'webgl2' && !glStates.has(context)) answerHere(context);
+        return context;
+    };
+    return canvas;
+}
+
 // A segmenter that has proved it works (one inference), not in use yet.
 async function buildSegmenter(which) {
-    const canvas = document.createElement('canvas');
+    const canvas = makeEngineCanvas();
     const segmenter = await createSegmenter(which, canvas);
     segmenterDelegates.set(segmenter, which);
     try {
@@ -147,6 +195,8 @@ async function buildSegmenter(which) {
 function closeSegmenter(segmenter, { broken = false } = {}) {
     const gl = segmenterContexts.get(segmenter);
     segmenterContexts.delete(segmenter);
+    for (const canvas of Object.values(segmenterCanvases.get(segmenter) || {})) canvas.width = canvas.height = 0;
+    segmenterCanvases.delete(segmenter);
     if (!broken) {
         try { segmenter.close(); } catch { /* already gone */ }
     }
@@ -271,11 +321,6 @@ export function release() {
     gpuFailures = 0;  // the next load tries the GPU again
     gpuBlockedUntil = 0;
     if (segmenter) closeSegmenter(segmenter);
-    for (const name of Object.keys(canvases)) {
-        canvases[name].width = 0;
-        canvases[name].height = 0;
-        delete canvases[name];
-    }
 }
 
 // A segmenter that failed once is never used again. MediaPipe moves an image-mode task's
@@ -363,9 +408,13 @@ export function frameTiles(h, w) {
 
 // --- Pixel helpers --------------------------------------------------------------------------
 // Reused scratch canvases. detect() is synchronous from start to end,
-// so concurrent checks never interleave on them.
-const canvases = {};
-function scratch(name, w, h) {
+// so concurrent checks never interleave on them. Each segmenter has its own: canvases die with
+// Safari's GPU process without a word (they kept old pixels: up to 13% of the skin missed), and
+// the only sign is a lost WebGL context that is older than they are.
+const segmenterCanvases = new WeakMap();
+function scratch(segmenter, name, w, h) {
+    let canvases = segmenterCanvases.get(segmenter);
+    if (!canvases) segmenterCanvases.set(segmenter, canvases = {});
     let canvas = canvases[name];
     if (!canvas) canvas = canvases[name] = document.createElement('canvas');
     if (canvas.width !== w || canvas.height !== h) {
@@ -378,10 +427,20 @@ function scratch(name, w, h) {
     return { canvas, ctx };
 }
 
-// Bilinear resize of a float map with cv2.INTER_LINEAR geometry (pixel centres aligned).
-function resizeBilinear(src, sw, sh, dw, dh) {
-    if (sw === dw && sh === dh) return src;
-    const out = new Float32Array(dw * dh);
+// Mark in `mask` (W wide) the pixels of the dw×dh window at (ox, oy) where the sw×sh map `src`,
+// resized to that window, is above the threshold: a bilinear resize with cv2.INTER_LINEAR geometry
+// (pixel centres aligned), of which only "above or not" is kept. Skin is where the highest of all
+// passes is above it, which is the same as any pass being above it. A resized pixel is never higher
+// than the source pixels around it, so rows between two without skin are skipped.
+function markSkin(src, sw, sh, mask, W, ox, oy, dw, dh) {
+    const hot = new Uint8Array(sh);
+    let any = false;
+    for (let y = 0, i = 0; y < sh; y++) {
+        for (const end = i + sw; i < end; i++) {
+            if (src[i] > SKIN_PROB_THRESHOLD) { hot[y] = 1; any = true; i = end; break; }
+        }
+    }
+    if (!any) return false;
     const fx = sw / dw, fy = sh / dh;
     const x0s = new Int32Array(dw), x1s = new Int32Array(dw), wxs = new Float32Array(dw);
     for (let x = 0; x < dw; x++) {
@@ -393,17 +452,18 @@ function resizeBilinear(src, sw, sh, dw, dh) {
     }
     for (let y = 0; y < dh; y++) {
         const sy = Math.max(0, (y + 0.5) * fy - 0.5);
-        const y0 = Math.min(Math.floor(sy), sh - 1);
-        const r0 = y0 * sw, r1 = Math.min(y0 + 1, sh - 1) * sw;
-        const wy = sy - y0, o = y * dw;
+        const y0 = Math.min(Math.floor(sy), sh - 1), y1 = Math.min(y0 + 1, sh - 1);
+        if (!hot[y0] && !hot[y1]) continue;
+        const r0 = y0 * sw, r1 = y1 * sw;
+        const wy = sy - y0, o = (oy + y) * W + ox;
         for (let x = 0; x < dw; x++) {
             const a = src[r0 + x0s[x]], b = src[r0 + x1s[x]];
             const c = src[r1 + x0s[x]], d = src[r1 + x1s[x]];
             const top = a + (b - a) * wxs[x], bottom = c + (d - c) * wxs[x];
-            out[o + x] = top + (bottom - top) * wy;
+            if (Math.fround(top + (bottom - top) * wy) > SKIN_PROB_THRESHOLD) mask[o + x] = 1;
         }
     }
-    return out;
+    return true;
 }
 
 // Dilate a 0/1 mask with OpenCV's MORPH_ELLIPSE (2r+1)×(2r+1) kernel — row dy of the kernel
@@ -411,6 +471,8 @@ function resizeBilinear(src, sw, sh, dw, dh) {
 function dilateEllipse(mask, w, h, r) {
     const halves = [];
     for (let dy = -r; dy <= r; dy++) halves.push(Math.round(r * Math.sqrt((r * r - dy * dy) / (r * r))));
+    const used = new Uint8Array(h);  // rows with any skin: the others add nothing
+    for (let y = 0; y < h; y++) used[y] = mask.subarray(y * w, (y + 1) * w).includes(1) ? 1 : 0;
     // Horizontal dilation once per distinct half-width, via per-row prefix counts.
     const rows = new Map();
     const prefix = new Int32Array(w + 1);
@@ -418,6 +480,7 @@ function dilateEllipse(mask, w, h, r) {
         if (k === 0) { rows.set(0, mask); continue; }
         const out = new Uint8Array(w * h);
         for (let y = 0; y < h; y++) {
+            if (!used[y]) continue;
             const o = y * w;
             for (let x = 0; x < w; x++) prefix[x + 1] = prefix[x] + mask[o + x];
             for (let x = 0; x < w; x++) {
@@ -431,7 +494,7 @@ function dilateEllipse(mask, w, h, r) {
         const o = y * w;
         for (let i = 0; i < halves.length; i++) {
             const sy = y + i - r;
-            if (sy < 0 || sy >= h) continue;
+            if (sy < 0 || sy >= h || !used[sy]) continue;
             const src = rows.get(halves[i]), so = sy * w;
             for (let x = 0; x < w; x++) out[o + x] |= src[so + x];
         }
@@ -484,10 +547,12 @@ function notSkinColour(rgba, w, h) {
 // With the GPU delegate the masks are WebGL textures, and MPMask.getAsFloat32Array() reads
 // each back as RGBA float32 (16 bytes per pixel) behind its own GPU sync — two masks per
 // pass made that ~60% of the time in the simulator. Instead add body + face on the GPU, in
-// MediaPipe's own WebGL2 context, into one RGBA8 texture holding the sum as 16-bit fixed
-// point (error ≤ 1/131070, far too small to move the 0.3 threshold), and read that once:
-// ~25% faster, identical masks. The warm-up self-test compares it with the float path; on
-// any mismatch or GL error the engine quietly reads floats instead.
+// MediaPipe's own WebGL2 context, as 16-bit fixed point (error ≤ 1/131070, far too small to
+// move the 0.3 threshold). The sums of all passes of a picture go below each other into one RGBA8
+// texture (the "strip"), read back once at the end: every readback waits for the GPU, and an
+// ordinary photo takes 7–10 passes (173 → 117 ms a picture in the extension, identical masks).
+// The warm-up self-test compares it with the float path; on any mismatch or GL error the engine
+// quietly reads floats instead.
 const SUM_VS = `#version 300 es
 void main() {
     vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
@@ -498,13 +563,15 @@ precision highp float;
 precision highp sampler2D;
 uniform sampler2D u_body;
 uniform sampler2D u_face;
+uniform int u_top;
+uniform vec2 u_tag;
 out vec4 color;
 void main() {
-    ivec2 p = ivec2(gl_FragCoord.xy);
+    ivec2 p = ivec2(gl_FragCoord.xy) - ivec2(0, u_top);
     float s = texelFetch(u_body, p, 0).r + texelFetch(u_face, p, 0).r;
     float v = floor(clamp(s, 0.0, 1.0) * 65535.0 + 0.5);
     float hi = floor(v / 256.0);
-    color = vec4(hi, v - hi * 256.0, 0.0, 255.0) / 255.0;
+    color = vec4(hi, v - hi * 256.0, u_tag) / 255.0;
 }`;
 let gpuSumEnabled = true;          // cleared by the self-test or any GL failure
 const gpuSummers = new WeakMap();  // WebGL2 context → { program, … } or false (unusable)
@@ -524,10 +591,18 @@ function gpuSummer(gl) {
         }
         gl.linkProgram(program);
         if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+        // A float texture with LINEAR filtering can be "incomplete" (texelFetch then reads 0):
+        // a sampler reads the masks as NEAREST without touching their own settings.
+        const nearest = gl.createSampler();
+        gl.samplerParameteri(nearest, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.samplerParameteri(nearest, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         summer = {
             program,
+            nearest,
             uBody: gl.getUniformLocation(program, 'u_body'),
             uFace: gl.getUniformLocation(program, 'u_face'),
+            uTop: gl.getUniformLocation(program, 'u_top'),
+            uTag: gl.getUniformLocation(program, 'u_tag'),
             vao: gl.createVertexArray(),
             fbo: gl.createFramebuffer(),
             tex: gl.createTexture(),
@@ -541,21 +616,19 @@ function gpuSummer(gl) {
 }
 
 // Run fn with every piece of GL state it may touch saved and restored, so MediaPipe finds
-// its context exactly as it left it.
+// its context exactly as it left it. (What Safari would have to ask the GPU process for comes from
+// answerHere; the bindings below it keeps in this process.)
 function preservingGlState(gl, fn) {
-    const caps = [gl.BLEND, gl.DEPTH_TEST, gl.SCISSOR_TEST, gl.STENCIL_TEST, gl.CULL_FACE,
-        gl.DITHER, gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE];
+    const state = glStates.get(gl);
+    const caps = [...state.caps];
+    const viewport = state.viewport, colorMask = state.colorMask, activeTexture = state.activeTexture;
     const saved = {
         drawFb: gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING),
         readFb: gl.getParameter(gl.READ_FRAMEBUFFER_BINDING),
         program: gl.getParameter(gl.CURRENT_PROGRAM),
         vao: gl.getParameter(gl.VERTEX_ARRAY_BINDING),
-        viewport: gl.getParameter(gl.VIEWPORT),
-        colorMask: gl.getParameter(gl.COLOR_WRITEMASK),
         packBuffer: gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING),
         packAlignment: gl.getParameter(gl.PACK_ALIGNMENT),
-        activeTexture: gl.getParameter(gl.ACTIVE_TEXTURE),
-        caps: caps.map(cap => gl.isEnabled(cap)),
         units: []
     };
     for (let i = 0; i < 2; i++) {
@@ -563,7 +636,7 @@ function preservingGlState(gl, fn) {
         saved.units.push([gl.getParameter(gl.TEXTURE_BINDING_2D), gl.getParameter(gl.SAMPLER_BINDING)]);
     }
     try {
-        caps.forEach(cap => gl.disable(cap));
+        for (const [cap, on] of caps) if (on) gl.disable(cap);
         gl.colorMask(true, true, true, true);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
         gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
@@ -574,16 +647,16 @@ function preservingGlState(gl, fn) {
             gl.bindTexture(gl.TEXTURE_2D, tex);
             gl.bindSampler(unit, sampler);
         });
-        gl.activeTexture(saved.activeTexture);
+        gl.activeTexture(activeTexture);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, saved.drawFb);
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, saved.readFb);
         gl.useProgram(saved.program);
         gl.bindVertexArray(saved.vao);
-        gl.viewport(...saved.viewport);
-        gl.colorMask(...saved.colorMask);
+        gl.viewport(...viewport);
+        gl.colorMask(...colorMask);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, saved.packBuffer);
         gl.pixelStorei(gl.PACK_ALIGNMENT, saved.packAlignment);
-        caps.forEach((cap, i) => saved.caps[i] ? gl.enable(cap) : gl.disable(cap));
+        for (const [cap, on] of caps) if (on) gl.enable(cap);
     }
 }
 
@@ -591,7 +664,7 @@ function preservingGlState(gl, fn) {
 // error anywhere: MediaPipe goes on "working" and every mask reads back as zeros, i.e. "no
 // skin" — the picture would be shown unfiltered (found 2026-12-16 with WEBGL_lose_context: a
 // face came back clean in 5 ms, every time). So no mask counts unless its context is still
-// alive after it was read, and the GPU sum carries its own proof (the alpha its shader writes).
+// alive after it was read, and the GPU sum carries its own proof (the tag its shader writes).
 class ContextLostError extends Error {
     constructor() { super('WebGL context lost'); this.name = 'ContextLostError'; }
 }
@@ -602,68 +675,93 @@ function assertAlive(gl) {
     if (gl && gl.isContextLost()) throw new ContextLostError();
 }
 
-// body + face summed on the GPU, as a Float32Array; null when that isn't possible.
-function sumOnGpu(body, face) {
+// The sums of one picture's passes, below each other in one texture. sizes: [w, h] per pass.
+// Every pixel is written with the picture's own tag (1…65535) in its other two bytes, and
+// readStrip refuses the lot if one is missing: the texture still holds the previous picture's
+// masks, and one of those must never pass for this picture's ("no skin").
+let lastTag = 0;
+function startStrip(sizes) {
+    lastTag = lastTag % 65535 + 1;
+    let top = 0;
+    const cells = sizes.map(([w, h]) => {
+        const cell = { top, w, h };
+        top += h;
+        return cell;
+    });
+    return { gl: null, tag: lastTag, w: Math.max(...sizes.map(size => size[0])), h: top, cells };
+}
+
+// The strip couldn't be drawn or read although its context is alive: read floats instead.
+class StripError extends Error {
+    constructor(message) { super(message); this.name = 'StripError'; }
+}
+
+// Queue body + face of pass `index` into the strip; false when that isn't possible.
+function drawToStrip(strip, index, body, face) {
     const gl = body.canvas && body.canvas.getContext('webgl2');
     assertAlive(gl);
-    const summer = gl && gpuSummer(gl);
-    if (!summer) return null;
-    const w = body.width, h = body.height;
+    const cell = strip.cells[index];
+    if (!gl || !glStates.has(gl) || body.width !== cell.w || body.height !== cell.h) return false;
+    const summer = gpuSummer(gl);
+    if (!summer) return false;
     const texBody = body.getAsWebGLTexture(), texFace = face.getAsWebGLTexture();
     preservingGlState(gl, () => {
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindSampler(0, null);
-        gl.bindSampler(1, null);
-        if (summer.w !== w || summer.h !== h) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, summer.fbo);
+        if (!strip.gl && (summer.w < strip.w || summer.h < strip.h)) {  // nothing in it yet
+            summer.w = Math.max(summer.w, strip.w);
+            summer.h = Math.max(summer.h, strip.h);
+            gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, summer.tex);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, summer.w, summer.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-            gl.bindFramebuffer(gl.FRAMEBUFFER, summer.fbo);
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, summer.tex, 0);
-            summer.w = w;
-            summer.h = h;
-            summer.pixels = new Uint8Array(w * h * 4);
         }
-        gl.bindFramebuffer(gl.FRAMEBUFFER, summer.fbo);
-        // A float texture with LINEAR filtering can be "incomplete" (texelFetch then reads
-        // 0), so sample the masks NEAREST and put their filters back afterwards.
-        const filters = [];
-        for (const [unit, tex] of [[0, texBody], [1, texFace]]) {
+        [texBody, texFace].forEach((tex, unit) => {
             gl.activeTexture(gl.TEXTURE0 + unit);
             gl.bindTexture(gl.TEXTURE_2D, tex);
-            filters.push([unit, tex, gl.getTexParameter(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER),
-                gl.getTexParameter(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER)]);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        }
-        try {
-            gl.useProgram(summer.program);
-            gl.uniform1i(summer.uBody, 0);
-            gl.uniform1i(summer.uFace, 1);
-            gl.bindVertexArray(summer.vao);
-            gl.viewport(0, 0, w, h);
-            gl.drawArrays(gl.TRIANGLES, 0, 3);
-            summer.pixels.fill(0);
-            gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, summer.pixels);
-        } finally {
-            for (const [unit, tex, min, mag] of filters) {
-                gl.activeTexture(gl.TEXTURE0 + unit);
-                gl.bindTexture(gl.TEXTURE_2D, tex);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, min);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, mag);
-            }
-        }
+            gl.bindSampler(unit, summer.nearest);
+        });
+        gl.useProgram(summer.program);
+        gl.uniform1i(summer.uBody, 0);
+        gl.uniform1i(summer.uFace, 1);
+        gl.uniform1i(summer.uTop, cell.top);
+        gl.uniform2f(summer.uTag, strip.tag & 255, strip.tag >> 8);
+        gl.bindVertexArray(summer.vao);
+        gl.viewport(0, cell.top, cell.w, cell.h);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+    });
+    strip.gl = gl;
+    return true;
+}
+
+// The strip's sums, one Float32Array per pass (null for a pass not in `drawn`).
+function readStrip(strip, drawn) {
+    const gl = strip.gl, summer = gpuSummer(gl), size = strip.w * strip.h;
+    if (!summer.pixels || summer.pixels.length < size) summer.pixels = new Uint32Array(size);
+    const pixels = summer.pixels.fill(0, 0, size);
+    preservingGlState(gl, () => {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, summer.fbo);
+        gl.readPixels(0, 0, strip.w, strip.h, gl.RGBA, gl.UNSIGNED_BYTE,
+            new Uint8Array(pixels.buffer, 0, size * 4));
     });
     assertAlive(gl);
-    const px = summer.pixels, out = new Float32Array(w * h);
-    let drawn = 255;
-    for (let i = 0, j = 0; i < out.length; i++, j += 4) {
-        out[i] = (px[j] * 256 + px[j + 1]) / 65535;
-        drawn &= px[j + 3];
-    }
-    if (drawn !== 255) throw new Error('GPU mask sum was not drawn');
-    return out;
+    // As 32-bit numbers (every Safari device is little-endian): tag << 16 | low byte << 8 | high byte.
+    let wrong = 0;
+    const sums = strip.cells.map(({ top, w, h }, index) => {
+        if (!drawn[index]) return null;
+        const out = new Float32Array(w * h);
+        for (let y = 0, i = 0; y < h; y++) {
+            for (let j = (top + y) * strip.w, end = j + w; j < end; i++, j++) {
+                const v = pixels[j];
+                wrong |= (v >>> 16) ^ strip.tag;
+                out[i] = ((v & 255) * 256 + ((v >>> 8) & 255)) / 65535;
+            }
+        }
+        return out;
+    });
+    if (wrong) throw new StripError('GPU mask sum was not drawn');
+    return sums;
 }
 
 function sumOnCpu(body, face) {
@@ -673,22 +771,12 @@ function sumOnCpu(body, face) {
     return out;
 }
 
-// P(body-skin) + P(face-skin) for one result; call inside the segment callback.
+// P(body-skin) + P(face-skin) of one pass, read back at once; call inside the segment callback.
 function skinProbability(masks) {
     const body = masks[BODY_SKIN], face = masks[FACE_SKIN];
     const gl = contextOf(body);
-    if (gpuSumEnabled && body.hasWebGLTexture() && face.hasWebGLTexture()) {
-        try {
-            const sum = sumOnGpu(body, face);
-            if (sum) return sum;
-        } catch (error) {
-            assertAlive(gl);  // lost: the floats would read as zeros too
-            console.warn('[Image Filter engine] GPU mask sum failed, reading floats:', error);
-        }
-        gpuSumEnabled = false;
-    }
     const sum = sumOnCpu(body, face);
-    assertAlive(gl);
+    assertAlive(gl);  // lost: the floats read as zeros
     return sum;
 }
 
@@ -698,7 +786,9 @@ function checkGpuSum(masks) {
     if (!gpuSumEnabled || !body.hasWebGLTexture()) return;
     let ok = false;
     try {
-        const gpu = sumOnGpu(body, face);
+        // Second of two cells, so that the offset is tested as well.
+        const strip = startStrip([[body.width, 1], [body.width, body.height]]);
+        const gpu = drawToStrip(strip, 1, body, face) && readStrip(strip, [false, true])[1];
         const cpu = sumOnCpu(body, face);
         let maxDiff = 0, spread = 0;
         for (let i = 0; gpu && i < cpu.length; i++) {
@@ -714,29 +804,59 @@ function checkGpuSum(masks) {
 }
 
 // --- Detection ------------------------------------------------------------------------------
-// One inference on `input`; its skin probability, scaled to w×h, is max-merged into prob
-// (work resolution, workW wide) at (ox, oy). The callback form of segment() reads the two
-// masks in place instead of copying all six.
-function segmentInto(segmenter, input, prob, workW, ox, oy, w, h) {
-    let skin = null, mw = 0, mh = 0;
-    try {
-        segmenter.segment(input, result => {
-            const masks = result.confidenceMasks;
-            mw = masks[BODY_SKIN].width;
-            mh = masks[BODY_SKIN].height;
-            skin = skinProbability(masks);
+// One inference on `input`. Its skin probability goes into the strip (returns null), or comes back
+// as floats when it can't. The callback form of segment() reads the two masks in place instead of
+// copying all six.
+function segmentPass(segmenter, input, strip, index) {
+    let own = null;
+    segmenter.segment(input, result => {
+        const masks = result.confidenceMasks;
+        const body = masks[BODY_SKIN], face = masks[FACE_SKIN];
+        if (gpuSumEnabled && body.hasWebGLTexture() && face.hasWebGLTexture()) {
+            try {
+                if (drawToStrip(strip, index, body, face)) return;
+            } catch (error) {
+                assertAlive(contextOf(body));  // lost: the floats would read as zeros too
+                console.warn('[Image Filter engine] GPU mask sum failed, reading floats:', error);
+            }
+            gpuSumEnabled = false;
+        }
+        own = { sum: skinProbability(masks), w: body.width, h: body.height };
+    });
+    assertAlive(segmenterContexts.get(segmenter));
+    return own;
+}
+
+// Every pass of a picture: [{ sum, w, h }]. `inputs` draws the input of pass i and returns it.
+function segmentAll(segmenter, inputs, sizes) {
+    for (;;) {
+        const strip = startStrip(sizes);
+        // Drawing an input is outside bySegmenter: a picture that can't be drawn is no reason to
+        // replace the segmenter.
+        const own = inputs.map((draw, i) => {
+            const input = draw();
+            return bySegmenter(() => segmentPass(segmenter, input, strip, i));
         });
-        assertAlive(segmenterContexts.get(segmenter));
+        const drawn = own.map(result => !result);
+        if (!drawn.includes(true)) return own;
+        try {
+            const sums = bySegmenter(() => readStrip(strip, drawn));
+            return own.map((result, i) => result || { sum: sums[i], w: sizes[i][0], h: sizes[i][1] });
+        } catch (error) {
+            if (!(error instanceof StripError)) throw error;
+            console.warn('[Image Filter engine] GPU mask sum failed, reading floats:', error);
+            gpuSumEnabled = false;  // once more, without it
+        }
+    }
+}
+
+// Runs `work`; what it throws is marked as the segmenter's fault (checkPicture replaces it then).
+function bySegmenter(work) {
+    try {
+        return work();
     } catch (error) {
         throw Object.assign(error instanceof Error ? error : new Error(String(error)),
             { fromSegmenter: true });
-    }
-    const part = resizeBilinear(skin, mw, mh, w, h);
-    for (let y = 0; y < h; y++) {
-        const o = (oy + y) * workW + ox, p = y * w;
-        for (let x = 0; x < w; x++) {
-            if (part[p + x] > prob[o + x]) prob[o + x] = part[p + x];
-        }
     }
 }
 
@@ -748,39 +868,43 @@ function detect(segmenter, source, w, h, mode) {
     // Work copy (only needed to cut tiles from); white under transparent pixels.
     let workCanvas = null;
     if (tiles.length) {
-        const s = scratch('work', W, H);
+        const s = scratch(segmenter, 'work', W, H);
         s.ctx.fillStyle = '#ffffff';
         s.ctx.fillRect(0, 0, W, H);
         s.ctx.drawImage(source, 0, 0, W, H);
         workCanvas = s.canvas;
     }
     const full = fitWithin(W, H, SEG_FULL_MAX);
-    const f = scratch('full', full.w, full.h);
+    const f = scratch(segmenter, 'full', full.w, full.h);
     f.ctx.fillStyle = '#ffffff';
     f.ctx.fillRect(0, 0, full.w, full.h);
     f.ctx.drawImage(workCanvas || source, 0, 0, full.w, full.h);
 
     const t0 = performance.now();
-    const prob = new Float32Array(W * H);
-    segmentInto(segmenter, f.canvas, prob, W, 0, 0, W, H);
-    for (const { y, x, size } of tiles) {
-        const side = Math.min(size, MODEL_INPUT);
-        const t = scratch('tile', side, side);
-        t.ctx.drawImage(workCanvas, x, y, size, size, 0, 0, side, side);
-        segmentInto(segmenter, t.canvas, prob, W, x, y, size, size);
-    }
-
-    // Tiny images: zero P(skin) where the colour can't be skin. The whole-image canvas `f` is
-    // the work copy here (it only shrinks above SEG_FULL_MAX ≥ SKIN_COLOUR_GATE_MAX).
-    if (Math.max(W, H) <= SKIN_COLOUR_GATE_MAX) {
-        const notSkin = notSkinColour(f.ctx.getImageData(0, 0, W, H).data, W, H);
-        for (let i = 0; i < prob.length; i++) if (notSkin[i]) prob[i] = 0;
-    }
+    const passes = [{ y: 0, x: 0, w: W, h: H }, ...tiles.map(({ y, x, size }) => ({ y, x, w: size, h: size }))];
+    const side = tiles.length ? Math.min(tiles[0].size, MODEL_INPUT) : 0;  // all tiles are one size
+    const results = segmentAll(segmenter,
+        [() => f.canvas, ...tiles.map(({ y, x, size }) => () => {
+            const tile = scratch(segmenter, 'tile', side, side);
+            tile.ctx.drawImage(workCanvas, x, y, size, size, 0, 0, side, side);
+            return tile.canvas;
+        })],
+        [[full.w, full.h], ...tiles.map(() => [side, side])]);
 
     const t1 = performance.now();
     let mask = new Uint8Array(W * H);
-    for (let i = 0; i < mask.length; i++) mask[i] = prob[i] > SKIN_PROB_THRESHOLD ? 1 : 0;
-    mask = dilateEllipse(mask, W, H, Math.max(1, pyRound(Math.max(W, H) * SKIN_DILATE_PER_PX)));
+    let anySkin = false;
+    results.forEach(({ sum, w: sw, h: sh }, i) => {
+        const { y, x, w: dw, h: dh } = passes[i];
+        if (markSkin(sum, sw, sh, mask, W, x, y, dw, dh)) anySkin = true;
+    });
+    // Tiny images: no skin where the colour can't be skin. The whole-image canvas `f` is
+    // the work copy here (it only shrinks above SEG_FULL_MAX ≥ SKIN_COLOUR_GATE_MAX).
+    if (anySkin && Math.max(W, H) <= SKIN_COLOUR_GATE_MAX) {
+        const notSkin = notSkinColour(f.ctx.getImageData(0, 0, W, H).data, W, H);
+        for (let i = 0; i < mask.length; i++) if (notSkin[i]) mask[i] = 0;
+    }
+    if (anySkin) mask = dilateEllipse(mask, W, H, Math.max(1, pyRound(Math.max(W, H) * SKIN_DILATE_PER_PX)));
 
     // Run-length encode (alternating runs, starting with not-skin): a few hundred numbers
     // instead of hundreds of thousands of pixels, cheap to send to the content script.
@@ -803,7 +927,7 @@ function detect(segmenter, source, w, h, mode) {
         containsSkin: skinRatio >= SKIN_RATIO_THRESHOLD,
         skinRatio,
         mask: { w: W, h: H, runs },
-        passes: 1 + tiles.length,
+        passes: passes.length,
         segmentMs: t1 - t0,
         postMs: performance.now() - t1
     };
