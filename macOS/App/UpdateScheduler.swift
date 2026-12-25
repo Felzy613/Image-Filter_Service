@@ -15,14 +15,21 @@
 //    - installing ends with the watcher being restarted by launchd (its KeepAlive), now running
 //      from the new app. That takes a moment and shows nothing.
 //
+//  Quitting Safari and opening it again takes a person about a second, so nothing may wait once
+//  Safari has closed: the install starts at once and the watcher restarts right after it. The restart
+//  belongs to it: the new app's first start makes Launch Services register the extension again, and a
+//  Safari that is already open then drops the extension and loads it again (~0.3 s without a filter).
+//  What is slow (download, checks, macOS's scan of the new app) is done before, while Safari is open.
+//
 
 import Cocoa
 import os.log
 
-final class UpdateScheduler {
+@MainActor final class UpdateScheduler {
     private let logger = Logger(subsystem: "FelzyTech.Image-Filter-Service", category: "UpdateScheduler")
     private let service: UpdateService
     private let safariRunning: () -> Bool
+    private let restart: (() -> Void)?
 
     private var timer: Timer?
     private var working = false
@@ -30,10 +37,13 @@ final class UpdateScheduler {
     private var nextInstallAttempt = Date.distantPast
     private var requests: UpdateSignal.Listener?
     private var lastRequestedCheck = Date.distantPast
+    private var scannedVersion: String?
 
-    init(service: UpdateService, safariRunning: @escaping () -> Bool) {
+    /// `restart` replaces the real restart into the new version (tests only).
+    init(service: UpdateService, safariRunning: @escaping () -> Bool, restart: (() -> Void)? = nil) {
         self.service = service
         self.safariRunning = safariRunning
+        self.restart = restart
     }
 
     func start() {
@@ -52,20 +62,37 @@ final class UpdateScheduler {
         timer.tolerance = 10
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
-        // The watcher that starts right after an update sweeps away the replaced copy's registrations.
+        // The watcher that starts right after an update sweeps away the replaced copy's registrations:
+        // Launch Services registers the renamed old bundle again a moment after the swap.
         let service = self.service
         Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
-            service.removeLeftoverRegistrations()
+            for seconds: UInt64 in [4, 16] {
+                try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                service.removeLeftoverRegistrations()
+            }
         }
+        scanAhead()                                    // one staged before this watcher started
         // An update staged earlier may be installable right now (Safari is often closed at login).
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.tick() }
         logger.info("Self-update scheduler started")
     }
 
-    /// The last Safari window / web app just quit: the moment a waiting update can go in.
+    /// The last Safari window / web app just quit: the moment a waiting update can go in. Now, not in
+    /// a few seconds: someone who restarts Safari to get the update has it open again after about one.
+    /// (Looked at again shortly after, in case the list of running apps still had Safari in it.)
     func safariDidClose() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.tick() }
+        tick()
+        for delay in [0.3, 3] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.tick() }
+        }
+    }
+
+    /// Lets macOS scan a waiting update while Safari is open, so its first start isn't held up later.
+    private func scanAhead() {
+        guard let version = service.pendingVersion, version != scannedVersion else { return }
+        scannedVersion = version
+        let service = self.service
+        DispatchQueue.global(qos: .utility).async { service.scanStagedApp() }
     }
 
     private func tick() {
@@ -112,6 +139,7 @@ final class UpdateScheduler {
             await MainActor.run { [weak self] in
                 self?.working = false
                 self?.requests?.publish(report.phase, version: report.version)
+                self?.scanAhead()
                 self?.tick()                           // install right away if Safari happens to be closed
             }
         }
@@ -120,14 +148,17 @@ final class UpdateScheduler {
     private func install() {
         working = true
         let service = self.service
-        Task.detached(priority: .utility) {
+        let safariStillClosed: @Sendable () -> Bool = { [weak self] in
+            DispatchQueue.main.sync { MainActor.assumeIsolated { self?.canInstallNow() ?? false } }
+        }
+        Task.detached(priority: .userInitiated) {
             do {
-                _ = try service.installPending()
-                // Launch Services re-registers the renamed old bundle a moment later: sweep once it has
-                // settled, before this process is replaced.
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                service.removeLeftoverRegistrations()
+                _ = try service.installPending(stillAllowed: safariStillClosed)
+                // At once, before Safari is open again (see the top of this file). The new watcher
+                // sweeps up the replaced copy's registrations.
                 await MainActor.run { [weak self] in self?.restartIntoNewVersion() }
+            } catch UpdateError.safariOpened {
+                await MainActor.run { [weak self] in self?.working = false }   // the next quit installs it
             } catch {
                 await MainActor.run { [weak self] in
                     self?.working = false
@@ -140,6 +171,7 @@ final class UpdateScheduler {
     /// The app on disk is the new version; this process is still the old one. Let launchd start the
     /// new copy. (Safari opened during the swap? Starting a new watcher is still right.)
     private func restartIntoNewVersion() {
+        if let restart { restart(); return }
         let appURL = Bundle.main.bundleURL
 
         let kick = Process()

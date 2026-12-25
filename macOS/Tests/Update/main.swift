@@ -1,5 +1,5 @@
 //
-//  Tests for the self-updater (macOS/App/UpdateCore.swift, UpdateService.swift). Not part of any
+//  Tests for the self-updater (macOS/App/UpdateCore.swift, UpdateService.swift, UpdateScheduler.swift). Not part of any
 //  Xcode target; run with scripts/test_update.sh, which builds the fixtures (signed test apps,
 //  signed manifests) and a local server first.
 //
@@ -424,6 +424,82 @@ do {
     for _ in 0..<UpdateConfig.maxInstallAttempts { _ = try? svc.installPending() }
     check(svc.report(after: .success(.staged(version: "1.0.1"))) == (.blocked, "1.0.1"), "given up -> blocked")
 }
+
+// MARK: - Restarting Safari to get an update (UpdateScheduler)
+
+// Safari opened again while the staged app was being verified: nothing changes, nothing is counted.
+do {
+    let (svc, installed, _) = makeService("ok")
+    _ = try? await svc.checkAndStage()
+    for _ in 0..<(UpdateConfig.maxInstallAttempts + 1) {
+        do { _ = try svc.installPending(stillAllowed: { false }); check(false, "reopened: must not install") }
+        catch { check(kind(error) == "safariOpened", "reopened: safariOpened, got \(error)") }
+    }
+    check(installedVersion(installed) == "1.0.0", "reopened: the installed app is untouched")
+    check(svc.loadState().failedInstalls.isEmpty, "reopened: not counted as failed installs")
+    check(svc.pendingVersion == "1.0.1", "reopened: the update still waits")
+    check((try? svc.installPending()) == "1.0.1" && installedVersion(installed) == "1.0.1", "reopened: installs at the next quit")
+}
+
+// The scan ahead loads the staged app without letting it run, and leaves it installable.
+do {
+    let (svc, installed, _) = makeService("ok")
+    check(!svc.scanStagedApp(hold: 0), "scan: nothing staged, nothing to scan")
+    _ = try? await svc.checkAndStage()
+    check(svc.scanStagedApp(hold: 0.5), "scan: the app was ended while still paused (it never ran)")
+    check((try? svc.installPending()) == "1.0.1" && output(of: installed) == "IFSTest ok", "scan: installs and runs afterwards")
+}
+
+// (`start()` is not used here: it would listen on the real watcher's notification names.)
+final class PretendSafari: @unchecked Sendable {
+    var open = true
+    var restartedAt: Date?
+    /// Answers for the next questions, before `open` counts again.
+    var script: [Bool] = []
+    func isOpen() -> Bool { script.isEmpty ? open : script.removeFirst() }
+}
+func wait(_ seconds: Double) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9)) }
+
+// Quit Safari, open it again 1 s later (measured on a live Mac: 1.1 and 1.7 s, and neither installed):
+// by then the new version must be in place AND its watcher must have been started.
+@MainActor func quickRestart() async {
+    let (svc, installed, _) = makeService("ok")
+    _ = try? await svc.checkAndStage()
+    let safari = PretendSafari()
+    let scheduler = UpdateScheduler(service: svc, safariRunning: { safari.isOpen() }, restart: { safari.restartedAt = Date() })
+    scheduler.safariDidClose()                 // a web app quit, Safari itself is still open
+    await wait(0.6)
+    check(installedVersion(installed) == "1.0.0" && safari.restartedAt == nil, "restart: nothing is installed while Safari is open")
+    await wait(2.6)                            // let that call's later looks pass
+    safari.open = false
+    let quitAt = Date()
+    scheduler.safariDidClose()
+    await wait(1)
+    safari.open = true
+    check(installedVersion(installed) == "1.0.1", "restart: installed before Safari is open again")
+    check(safari.restartedAt != nil, "restart: the new watcher was started before Safari is open again")
+    if let at = safari.restartedAt { print("note: installed and restarted \(Int(at.timeIntervalSince(quitAt) * 1000)) ms after Safari quit") }
+}
+
+// Safari is back before the swap: the update waits, and the very next quit installs it (no 15 min pause).
+@MainActor func tooQuickRestart() async {
+    let (svc, installed, _) = makeService("ok")
+    _ = try? await svc.checkAndStage()
+    let safari = PretendSafari()
+    let scheduler = UpdateScheduler(service: svc, safariRunning: { safari.isOpen() }, restart: { safari.restartedAt = Date() })
+    safari.script = [false]                    // closed when the install starts, open again before the swap
+    scheduler.safariDidClose()
+    await wait(3.4)
+    check(installedVersion(installed) == "1.0.0" && safari.restartedAt == nil, "too quick: nothing swapped under an open Safari")
+    safari.open = false
+    scheduler.safariDidClose()
+    await wait(1)
+    check(installedVersion(installed) == "1.0.1" && safari.restartedAt != nil, "too quick: the next quit installs it")
+}
+
+async let first: Void = quickRestart()         // together: both mostly wait
+async let second: Void = tooQuickRestart()
+_ = await (first, second)
 
 print(failures == 0 ? "All update tests passed." : "\(failures) update test(s) failed.")
 exit(failures == 0 ? 0 : 1)

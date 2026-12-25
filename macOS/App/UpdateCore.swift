@@ -33,6 +33,8 @@ nonisolated enum UpdateError: Error, Equatable, LocalizedError {
     case bundleInvalid(String)
     case notWritable(String)
     case installFailed(String)
+    /// Not a failure: Safari was opened again before the swap, so the update waits for the next quit.
+    case safariOpened
 
     var errorDescription: String? {
         switch self {
@@ -48,6 +50,7 @@ nonisolated enum UpdateError: Error, Equatable, LocalizedError {
         case .bundleInvalid(let m): return "the update app failed verification: \(m)"
         case .notWritable(let m): return "cannot replace the installed app: \(m)"
         case .installFailed(let m): return "install failed: \(m)"
+        case .safariOpened: return "Safari was opened again before the update went in"
         }
     }
 }

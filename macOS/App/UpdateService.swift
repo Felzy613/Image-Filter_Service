@@ -333,10 +333,40 @@ nonisolated final class UpdateService: @unchecked Sendable {
 
     // MARK: Install
 
+    /// Has macOS scan the staged app now, while Safari is still open. The first time a new app is
+    /// started, macOS scans its whole bundle first (0.75 s for ours), and the watcher's first start is
+    /// what makes Launch Services settle the new extension, so that scan would hold it up at the worst
+    /// moment: Safari is being opened again. The result is remembered when the app is moved (measured:
+    /// first start after the move 4 ms instead of 300-700 ms).
+    ///
+    /// The app is only loaded, paused, and then ended: none of its code runs. (Running it from here
+    /// would register a second copy of the app and its extension.) Blocks for `hold` seconds. True if
+    /// it was ended while still paused.
+    @discardableResult
+    func scanStagedApp(hold: TimeInterval = 10) -> Bool {
+        guard pendingVersion != nil, let staged = loadState().staged,
+              let program = Bundle(url: URL(fileURLWithPath: staged.appPath))?.executableURL?.path else { return false }
+        var attributes: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attributes) == 0 else { return false }
+        defer { posix_spawnattr_destroy(&attributes) }
+        guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_START_SUSPENDED)) == 0 else { return false }
+        var arguments: [UnsafeMutablePointer<CChar>?] = [strdup(program), nil]
+        defer { free(arguments[0]) }
+        var pid: pid_t = 0
+        guard posix_spawn(&pid, program, nil, &attributes, &arguments, environ) == 0 else { return false }
+        Thread.sleep(forTimeInterval: hold)
+        kill(pid, SIGKILL)
+        var status: Int32 = 0
+        while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+        return status & 0x7F == SIGKILL
+    }
+
     /// Replaces the installed app with the staged one. Returns the version now installed. The caller
     /// restarts the watcher afterwards (UpdateScheduler); this never touches running processes.
+    /// `stillAllowed` is asked once more right before the swap (Safari may have been opened again
+    /// while the staged app was being verified); if it says no, nothing changes and nothing is counted.
     @discardableResult
-    func installPending() throws -> String {
+    func installPending(stillAllowed: () -> Bool = { true }) throws -> String {
         if let why = disabledReason { throw UpdateError.disabled(why) }
         guard let lock = UpdateLock(path: options.root.appendingPathComponent("lock").path) else { throw UpdateError.busy }
         defer { lock.release() }
@@ -346,11 +376,14 @@ nonisolated final class UpdateService: @unchecked Sendable {
             throw UpdateError.installFailed("\(staged.version) is not newer than \(options.currentVersion)")
         }
         do {
-            try performInstall(staged)
+            try performInstall(staged, stillAllowed: stillAllowed)
             updateState { $0.staged = nil; $0.installedVersion = staged.version; $0.failedInstalls[staged.version] = nil }
             removeTree(options.root.appendingPathComponent("staged/\(staged.version)"))
             log("installed \(staged.version) (was \(options.currentVersion))")
             return staged.version
+        } catch UpdateError.safariOpened {
+            log("\(staged.version) not installed yet: Safari was opened again")
+            throw UpdateError.safariOpened
         } catch {
             let text = (error as? UpdateError)?.errorDescription ?? error.localizedDescription
             log("install of \(staged.version) failed: \(text)")
@@ -359,7 +392,7 @@ nonisolated final class UpdateService: @unchecked Sendable {
         }
     }
 
-    private func performInstall(_ staged: UpdateState.Staged) throws {
+    private func performInstall(_ staged: UpdateState.Staged, stillAllowed: () -> Bool) throws {
         let newApp = URL(fileURLWithPath: staged.appPath)
         let installed = options.installedApp
         let parent = installed.deletingLastPathComponent()
@@ -369,6 +402,7 @@ nonisolated final class UpdateService: @unchecked Sendable {
         guard fm.isWritableFile(atPath: parent.path) else {
             throw UpdateError.notWritable("\(parent.path) is not writable by this user")
         }
+        guard stillAllowed() else { throw UpdateError.safariOpened }
 
         let old = try swapIn(new: newApp, over: installed)
         do {

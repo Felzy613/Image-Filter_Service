@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests for the macOS self-updater (macOS/App/UpdateCore.swift, UpdateService.swift) and the CI
+# Tests for the macOS self-updater (macOS/App/UpdateCore.swift, UpdateService.swift, UpdateScheduler.swift) and the CI
 # signing tool (scripts/update/sign_update.swift). Plain swiftc, no Xcode project needed.
 #
 # Builds throw-away signed test apps (ad-hoc signed, bundle id test.ifs.app), signs manifests for
@@ -120,7 +120,7 @@ for _ in $(seq 1 50); do [ -s "$OUT/port" ] && break; sleep 0.1; done
 
 swiftc -swift-version 5 -o "$OUT/update_tests" \
     macOS/App/UpdateConfig.swift macOS/App/UpdateCore.swift macOS/App/UpdateService.swift \
-    macOS/App/UpdateSignal.swift \
+    macOS/App/UpdateSignal.swift macOS/App/UpdateScheduler.swift \
     macOS/Tests/Update/main.swift
 
 mkdir -p "$OUT/work"
