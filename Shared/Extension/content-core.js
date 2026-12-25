@@ -512,7 +512,9 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
         }
     });
 
-    const SEG_MAX = 768;           // engine input: tiled detection needs the pixels (ondevice/engine.js)
+    // Engine input: tiled detection needs the pixels. ondevice/engine.js works on 768; the Mac's native
+    // engine on 1152 (SkinDetector.workMax), which content.js sets here once it knows the platform.
+    IFS.segMax = 768;
     const MIN_OUT = 320;
     const OUTPUT_MAX = 1280;
 
@@ -782,7 +784,7 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
         try {
             image = await IFS.loadImage(url);
             const { w, h } = IFS.sizeOf(image);
-            const size = IFS.fit(w, h, SEG_MAX);
+            const size = IFS.fit(w, h, IFS.segMax);
             const encode = IFS.drawToCanvas(image, size.w, size.h);
             imageData = encode.toDataURL('image/jpeg', 0.85);
             IFS.releaseCanvas(encode);
@@ -814,7 +816,7 @@ video:not([data-ifs-unfiltered])${SPEC} { opacity: 0 !important; transition: non
     IFS.checkCanvas = async function (canvas, { mode } = {}) {
         if (!canvas.width || !canvas.height) return { failed: true };  // nothing drawn yet
         if (!(await IFS.mayCheck())) return { failed: true };  // not filtered here: never sent
-        const size = IFS.fit(canvas.width, canvas.height, SEG_MAX);
+        const size = IFS.fit(canvas.width, canvas.height, IFS.segMax);
         const small = size.w === canvas.width && size.h === canvas.height
             ? canvas : IFS.drawToCanvas(canvas, size.w, size.h);
         const imageData = small.toDataURL('image/jpeg', 0.8);

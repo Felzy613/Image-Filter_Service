@@ -234,12 +234,15 @@
     function loadDeviceEngine() {
         if (!deviceEnginePromise) {
             const started = performance.now();
-            deviceEnginePromise = import(browser.runtime.getURL('ondevice/engine.js'))
+            // The Mac asks its native side (Core ML) first and falls back to the same WebGL engine
+            // the iPhone uses: ondevice/native.js has the same functions as engine.js.
+            const file = config.platform === 'ios' ? 'engine.js' : 'native.js';
+            deviceEnginePromise = import(browser.runtime.getURL(`ondevice/${file}`))
                 .then(async engine => {
                     await engine.init();
                     deviceLastUse = Date.now();  // or the idle check below releases it within 15 s, before any picture
                     stats.engineLoadMs = Math.round(performance.now() - started);
-                    stats.delegate = engine.delegate;  // 'GPU' or 'CPU'
+                    stats.delegate = engine.delegate;  // 'Neural Engine', 'GPU' or 'CPU'
                     log(`Filter engine ready (${stats.delegate}) in ${stats.engineLoadMs}ms`);
                     if (engineLoadFailed) {
                         engineLoadFailed = false;
@@ -314,7 +317,7 @@
                     filteredImageUrl: analysis.filteredImageUrl
                 };
             }
-            if (engine.delegate) stats.delegate = engine.delegate;  // CPU for a while after GPU failures
+            if (engine.delegate) stats.delegate = engine.delegate;  // changes for a while after failures
             noteEngineFailures(engine);
             const ms = performance.now() - started;
             if (countStats) {

@@ -400,11 +400,12 @@
 
     // --- The filter engine ---------------------------------------------------------
     // The background page filters with MediaPipe in WebAssembly (ondevice/engine.js: the whole
-    // picture plus overlapping tiles): it gets a ≤768px copy — small people need the pixels — and
+    // picture plus overlapping tiles), on the Mac with Core ML (ondevice/native.js): it gets a small
+    // copy (IFS.segMax in content-core.js: 768px, 1152px on the Mac; small people need the pixels) and
     // returns the skin mask; the grey is painted here at full resolution from the image we
     // already decoded. So the common case — no skin — costs one small JPEG encode on this page,
     // and nothing large crosses to the background.
-    const SEG_MAX = 768;  // keep in sync with ondevice/engine.js (tiled detection needs the pixels)
+    const segMax = () => (globalThis.__ifs && globalThis.__ifs.segMax) || 768;
 
     // Missing when Safari started this tab without the extension API (see content-core.js): every
     // check then fails and the pictures stay hidden; a new tab works.
@@ -479,7 +480,7 @@
     }
 
     function encodeForSegmentation(image) {
-        const { w, h } = fitWithin(image, SEG_MAX);
+        const { w, h } = fitWithin(image, segMax());
         const canvas = drawToCanvas(image, w, h);
         try {
             return canvas.toDataURL('image/jpeg', 0.85);  // throws if tainted
@@ -1105,6 +1106,7 @@
         // over from before it was removed) must not count — and an unknown platform fails
         // closed the same way (background.js writes `platform` each time it loads).
         globalEnabled = result.platform === 'ios' ? result.isEnabled !== false : true;
+        if (result.platform === 'mac' && globalThis.__ifs) globalThis.__ifs.segMax = 1152;
         exclusions = readRules(Array.isArray(result.exclusions) ? result.exclusions : result.excludedSites);
         // Before the first decision, so unblocked pictures are never read or sent.
         if (globalThis.__ifs && globalThis.__ifs.setImageRules) globalThis.__ifs.setImageRules(exclusions);

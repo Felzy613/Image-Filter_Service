@@ -6,6 +6,7 @@ A Safari extension (Manifest v3, Mac and iPhone/iPad) that automatically interce
 
 ```
 Web Page → content.js (≤768px JPEG) → background.js → ondevice/engine.js (MediaPipe in WebAssembly, on the GPU)
+                                                      └ Mac: ondevice/native.js → Core ML on the Neural Engine
 Web Page ← content.js paints grey over the full-size picture ← skin mask ← background.js
 ```
 
@@ -20,6 +21,7 @@ An image is only ever shown once the exact picture it displays has been checked:
 - MediaPipe `selfie_multiclass_256x256` model detects face-skin and body-skin regions, with tiled detection that finds people who are small in the frame
 - Grey overlay applied over detected skin pixels; hair, clothes, and background untouched
 - Runs entirely in Safari: the model and runtime (~27 MB) ship inside the extension, on the GPU (WebGL2) with a CPU fallback
+- On Macs with Apple silicon and macOS 14 or later, the same model runs on the Neural Engine with a more careful decision (fewer misses, fewer false alarms); the WebGL engine takes over if anything goes wrong
 - Popup UI (iPhone/iPad: enable/disable; Mac: always on, password to unblock): unblock one page or a whole website for 15 minutes, 1 hour, 1 day, 1 week or always; filtering comes back on its own when the time is up. On the Mac, right-click a greyed picture → *Unblock Picture…* to unblock just that picture, for the same choice of times
 - On the Mac, a small background app keeps the extension switched on and installs updates silently
 
@@ -97,7 +99,7 @@ Image-Filter_Service/
 │   │   content-backgrounds.js, content-video.js   # Hide every picture until it has been checked
 │   ├── page-world.js                   # Runs in the page: opens shadow roots, blocks video fullscreen/PiP
 │   ├── background.js                   # Runs each picture through the engine
-│   ├── ondevice/                       # The engine: engine.js + MediaPipe WASM + model
+│   ├── ondevice/                       # The engine: engine.js + MediaPipe WASM + model; native.js (Mac)
 │   └── popup.html / popup.js / popup.css
 ├── macOS/
 │   ├── App/                            # Mac host app: setup window, background watcher, updater

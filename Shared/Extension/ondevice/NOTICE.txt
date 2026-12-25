@@ -12,4 +12,8 @@ selfie_multiclass_256x256.tflite
 
 Re-create or update these files with scripts/fetch_ondevice_assets.sh.
 
-engine.js is this project's own code.
+The Mac extension also contains SkinModel.mlmodelc, the same model converted to Core ML with
+scripts/convert_skin_model.py (same license), and self-test.jpg, NASA's portrait of astronaut Eileen Collins
+(public domain; NASA does not endorse this project).
+
+engine.js and native.js are this project's own code.

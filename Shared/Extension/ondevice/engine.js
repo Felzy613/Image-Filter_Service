@@ -940,7 +940,7 @@ function detect(segmenter, source, w, h, mode) {
 // It is decoded anew for every attempt, and only once the segmenter exists: when Safari's GPU
 // process dies, decoded pictures and canvases go blank with it ("no skin"), and the only sign
 // is that a WebGL context older than the picture is lost. `use(image, analysis)` makes the result.
-async function checkPicture(decode, mode, use) {
+export async function checkPicture(decode, mode, use) {
     let segmenter = await init();
     for (let attempt = 1; ; attempt++) {
         const image = await decode();
@@ -1043,14 +1043,15 @@ async function decodeBlob(blob) {
 // Full pipeline for an image we only have a URL for (the page wouldn't let the content
 // script read its pixels). The background page may fetch any site the extension is
 // allowed on, so it downloads and filters the image itself.
-export async function filterUrl(url, options = {}) {
+// `check` does the checking (native.js passes its own; it also gets the file).
+export async function filterUrl(url, options = {}, check = checkPicture) {
     const t0 = performance.now();
     // Give up before the content script does (20 s), so a dead host frees its place and is retried.
     const response = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
     if (!response.ok) throw new Error(`Image download failed: ${response.status}`);
     const blob = await response.blob();
     let decodeMs = 0;
-    return checkPicture(async () => {
+    return check(async () => {
         const image = await decodeBlob(blob);
         decodeMs = performance.now() - t0;
         return image;
@@ -1070,7 +1071,7 @@ export async function filterUrl(url, options = {}) {
             canvas.width = canvas.height = 0;
         }
         return { ...analysis, mask: undefined, filteredImageUrl, decodeMs };
-    });
+    }, blob);
 }
 
 // Segment a picture the content script already shrank (≤ SEG_MAX) and sent as a data URL. The
